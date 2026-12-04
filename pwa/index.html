@@ -674,10 +674,40 @@ function vesselDelay(vessel, scheds, mvs){
   }
   return null;
 }
-// Voyage checks against the carrier schedule (BNCT lists a voyage only days ahead).
-function voyageFlags(vessel, voyage, phase, etdDate, scheds, mvs){
+// A ship with no carrier schedule (INTEGRA, WAN HAI 101, …) still keeps a rhythm:
+// from the ETDs BNCT gave its past voyages, days per voyage number -> an
+// estimate for a voyage BNCT hasn't listed yet. Needs 3+ BNCT voyages in 150 days.
+// ponytail: median of consecutive gaps; a dry-dock or skipped call skews it until it ages out.
+const voyNum=(v)=>{ const m=(v||"").match(/\d+/g); return m?+m[m.length-1]:null; };
+function median(a){ const s=[...a].sort((x,y)=>x-y), k=s.length>>1; return s.length%2?s[k]:(s[k-1]+s[k])/2; }
+function voyagePattern(hist, vessel){
+  const since=localYMD(new Date(Date.now()-150*864e5)), byNum={};
+  for(const s of hist||[]){
+    if(s.etd_source!=="bnct"||!s.etd_belawan||s.etd_belawan<since||!nameMatches(vessel,s.vessel_name)) continue;
+    const n=voyNum(s.voyage); if(n!=null && !byNum[n]) byNum[n]=s.etd_belawan.slice(0,10);
+  }
+  const pts=Object.entries(byNum).map(([n,d])=>({n:+n,d})).sort((a,b)=>a.n-b.n);
+  if(pts.length<3) return null;
+  const rates=[]; for(let i=1;i<pts.length;i++) rates.push(daysBetween(pts[i].d,pts[i-1].d)/(pts[i].n-pts[i-1].n));
+  const rate=median(rates); if(!(rate>0)) return null;
+  return {rate, spread:median(rates.map(r=>Math.abs(r-rate))), last:pts[pts.length-1]};
+}
+function patternEstimate(hist, vessel, voyage){
+  const p=voyagePattern(hist,vessel), n=voyNum(voyage);
+  if(!p||n==null||n<=p.last.n) return null;
+  const steps=n-p.last.n, d=localDate(p.last.d); d.setDate(d.getDate()+Math.round(steps*p.rate));
+  return {date:localYMD(d), pm:Math.max(1,Math.round(steps*p.spread)), rate:p.rate};
+}
+const patternText=(e)=>`ETD ≈ ${fmtDate(e.date)} (±${e.pm} hari · ~${Math.round(e.rate)} hari per voyage)`;
+// Voyage checks against the carrier schedule (BNCT lists a voyage only days ahead),
+// or the ship's own rhythm when no carrier schedule covers it.
+function voyageFlags(vessel, voyage, phase, etdDate, scheds, mvs, hist){
   if(!vessel||!voyage) return [];
   const out=[], today=localYMD(), sch=schedFor(scheds,vessel,voyage);
+  if(phase==="notfound" && !sch){
+    const est=patternEstimate(hist,vessel,voyage), gap=est&&etdDate ? daysBetween(etdDate,est.date) : null;
+    if(gap!=null && Math.abs(gap)>Math.max(2,est.pm)) out.push(`⚠ ETD tercatat ${fmtDate(etdDate)} beda ${Math.abs(gap)} hari dari pola kapal (${patternText(est)})`);
+  }
   if(phase==="notfound"){
     const planned=(sch&&(sch.etd_belawan||sch.eta_belawan))||etdDate;
     const gap=sch&&sch.etd_belawan&&etdDate ? daysBetween(etdDate,sch.etd_belawan) : null;
@@ -701,9 +731,9 @@ function shipFlags(s, phase, etd){
 const alertsHtml=(list)=>list.map(t=>`<div class="kalert">${esc(t)}</div>`).join("");
 function phaseMeta(k){ return PHASE_ORDER.find(p=>p[0]===k) || PHASE_ORDER.find(p=>p[0]==="notfound"); }
 async function renderList(){
-  const [{data:vessels, error}, rows, scheds] = await Promise.all([
+  const [{data:vessels, error}, rows, scheds, hist] = await Promise.all([
     sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading"),
-    getActive(), getSchedules() ]);
+    getActive(), getSchedules(), getAllShipments() ]);
   if(error) throw error;
   if(!rows.length){ $("views").innerHTML=`<div class="empty">Belum ada pengiriman aktif.</div>`; return; }
   const mvs=(vessels||[]).filter(v=>v.vessel_name&&v.voyage);
@@ -714,7 +744,7 @@ async function renderList(){
     const r=readingOf(mv);
     s._phase=(!s.vessel_name||!s.voyage) ? "novessel" : phaseOf(mv);
     s._etd=etdOf(s.etd_belawan, r&&r.found?r.etd:null);
-    s._flags=shipFlags(s,s._phase,s._etd).concat(voyageFlags(s.vessel_name,s.voyage,s._phase,s.etd_belawan,scheds,mvs));
+    s._flags=shipFlags(s,s._phase,s._etd).concat(voyageFlags(s.vessel_name,s.voyage,s._phase,s.etd_belawan,scheds,mvs,hist));
     (lanes[s.exporter_code]=lanes[s.exporter_code]||[]).push(s);
   }
   // most urgent (earliest ETD, to the hour) first
@@ -759,13 +789,13 @@ function kanbanCard(s){
 
 // -- SHIPMENT DETAIL ------------------------------------------------------
 async function renderDetail(id){
-  const [{data:s, error}, chk, chkFound, {data:vessels}, scheds, {data:savedDrafts}] = await Promise.all([
+  const [{data:s, error}, chk, chkFound, {data:vessels}, scheds, hist, {data:savedDrafts}] = await Promise.all([
     sb.from("shipments").select("*,action_items(*),containers(*)").eq("id",id).single(),
     sb.from("bnct_checks").select("*").eq("shipment_id",id).order("checked_at",{ascending:false}).limit(1),
     // the last check where BNCT still listed the ship — kept after it departs
     sb.from("bnct_checks").select("*").eq("shipment_id",id).eq("found",1).order("checked_at",{ascending:false}).limit(1),
     sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading"),
-    getSchedules(),
+    getSchedules(), getAllShipments(),
     // drafts the bot saved from email: the team should answer (OK / revisi) within a day
     sb.from("mail_queue").select("doc_type,decided_at,filename").eq("shipment_id",id).eq("status","saved").eq("stage","draft"),
   ]);
@@ -796,7 +826,7 @@ async function renderDetail(id){
     : describeRecord(chkRow);
   const checkedAt = chkRow?chkRow.checked_at:null;
   const etd=etdOf(s.etd_belawan, shownRow&&shownRow.found?shownRow.etd:null);
-  const flags=s.status==="completed" ? [] : shipFlags(s,phase,etd).concat(voyageFlags(s.vessel_name,s.voyage,phase,s.etd_belawan,scheds,mvs));
+  const flags=s.status==="completed" ? [] : shipFlags(s,phase,etd).concat(voyageFlags(s.vessel_name,s.voyage,phase,s.etd_belawan,scheds,mvs,hist));
   $("title").textContent = `${s.exporter_code}${s.sequence_number}${s.iso?" · ISO":""}`;
   const w=document.createElement("div");
 
@@ -808,7 +838,8 @@ async function renderDetail(id){
     <div class="kv" style="margin-top:8px"><b>Tujuan</b><span>${esc(s.destination_port||"—")}${s.destination_country?", "+esc(s.destination_country):""}</span></div>
     <div class="kv"><b>Party</b><span>${s.container_quantity||"?"} × ${esc(s.container_size_short||"?")}</span></div>
     <div class="kv"><b>Booking</b><span>${esc(s.booking_number||"—")}</span></div>
-    ${sched?`<div class="kv"><b>Perkiraan pelayaran</b><span>${esc(schedText(sched))}</span></div>`:""}
+    ${sched?`<div class="kv"><b>Perkiraan pelayaran</b><span>${esc(schedText(sched))}</span></div>`
+      :(e=>!bnctSeen&&e?`<div class="kv"><b>Perkiraan (pola kapal)</b><span>${esc(patternText(e))}</span></div>`:"")(patternEstimate(hist,s.vessel_name,s.voyage))}
     ${s.shipping_company?`<div class="kv"><b>Pelayaran</b><span>${esc(s.shipping_company)}</span></div>`:""}
   </div>`));
 
@@ -1015,7 +1046,7 @@ async function renderMonitor(){
     sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading,last_checked_at"),
     getActive() ]);
   if(error) throw error;
-  const scheds=await getSchedules();
+  const [scheds, hist]=await Promise.all([getSchedules(), getAllShipments()]);
   const monitored=(vessels||[]).filter(v=>v.vessel_name&&v.voyage);
   const voyages={}; const novessel=[];
   for(const s of active){
@@ -1054,7 +1085,7 @@ async function renderMonitor(){
   w.appendChild(bar);
   for(const v of list){
     const [,label,color]=phaseMeta(v.phase); const r=readingOf(v.mv);
-    const flags=voyageFlags(v.vessel,v.voyage,v.phase,v.etd,scheds,monitored)
+    const flags=voyageFlags(v.vessel,v.voyage,v.phase,v.etd,scheds,monitored,hist)
       .concat(...v.ships.map(s=>shipFlags(s,v.phase,v.etdx).map(t=>`${s.exporter_code}${s.sequence_number}: ${t}`)));
     const card=el(`<div class="card">
       <div style="display:flex;align-items:center;gap:8px">
@@ -1063,7 +1094,8 @@ async function renderMonitor(){
         <span class="etd ${etdSoon(v.etdx)?"soon":""}">${esc(fmtEtd(v.etdx))}</span>
       </div>
       <div class="metaline"><span style="color:${color};font-weight:600">${esc(label)}</span>${v.etdx.date?` · ETD ${esc(etdLeft(v.etdx))}`:""}</div>
-      ${(sch=>sch&&v.phase==="notfound"?`<div class="metaline">🗓️ Perkiraan pelayaran: ${esc(schedText(sch))}</div>`:"")(schedFor(scheds,v.vessel,v.voyage))}
+      ${(sch=>v.phase!=="notfound"?"":sch?`<div class="metaline">🗓️ Perkiraan pelayaran: ${esc(schedText(sch))}</div>`
+        :(e=>e?`<div class="metaline">🔁 Perkiraan dari pola kapal: ${esc(patternText(e))}</div>`:"")(patternEstimate(hist,v.vessel,v.voyage)))(schedFor(scheds,v.vessel,v.voyage))}
       ${alertsHtml(flags)}
       ${carrierLink(v,scheds)}
       <div class="bnctslot"></div>
