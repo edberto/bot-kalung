@@ -81,17 +81,21 @@ def parse_pdf(data: bytes) -> list[dict]:
 
 
 def _mmdd(text: str, today: date) -> str | None:
-    """An Evergreen "MM/DD" with no year: a month/day earlier than today's is
-    next year (the schedule only runs forward), otherwise this year."""
+    """An Evergreen "MM/DD" with no year: the year that puts it nearest today.
+    The page keeps rows a few weeks old, so "past means next year" dated the
+    GREEN CELESTE 0815-135N call of 19 Nov 2026 into 2027; nearest still rolls
+    "01/05" seen in December into next year."""
     m = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})\s*", text or "")
     if not m:
         return None                                  # e.g. "---"
     month, day = int(m.group(1)), int(m.group(2))
-    year = today.year + (1 if (month, day) < (today.month, today.day) else 0)
-    try:
-        return date(year, month, day).isoformat()
-    except ValueError:
-        return None
+    options = []
+    for year in (today.year - 1, today.year, today.year + 1):
+        try:
+            options.append(date(year, month, day))
+        except ValueError:                           # 02/29 in a non-leap year
+            pass
+    return min(options, key=lambda d: abs(d - today)).isoformat() if options else None
 
 
 def parse_evergreen_html(text: str, today: date) -> list[dict]:

@@ -125,7 +125,7 @@
   .vessel { font-weight:700; }
   .metaline { color:var(--muted); font-size:13px; margin-top:2px; }
   .etd { margin-left:auto; font-size:13px; font-weight:700; white-space:nowrap; }
-  .etd.soon { color:var(--danger); }
+  .etd.soon, .etdsoon { color:var(--danger); }
   .grouphdr { font-size:12px; font-weight:800; letter-spacing:1px;
     margin:16px 4px 6px; }
   .chip { display:inline-block; background:var(--chip-bg); color:var(--chip-text); border:1px solid var(--chip-border);
@@ -344,8 +344,25 @@ function toast(m){ const t=$("toast"); t.textContent=m; t.classList.add("show");
 function badgeColor(code){ if(EXPORTER_COLORS[code]) return EXPORTER_COLORS[code]; let h=0; for(const c of (code||"")) h=(h*31+c.charCodeAt(0))%360; return `hsl(${h} 52% 40%)`; }
 function badge(code,seq,iso){ return `<span class="badge" style="background:${badgeColor(code)}">${esc(code)}${seq??""}</span>${iso?'<span class="isotag" title="ISO tank">ISO</span>':""}`; }
 function fmtDate(iso){ const d=localDate(iso); if(!d||isNaN(d)) return iso||"—"; return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; }
-function fmtDT(iso){ if(!iso) return "—"; const d=new Date(asUTC(iso)); if(isNaN(d)) return iso; return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+// Times are shown in Belawan's zone (WIB), whatever zone the phone is set to.
+const _jkt=new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Jakarta",year:"numeric",month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+function fmtDT(iso){ if(!iso) return "—"; const d=new Date(asUTC(iso)); if(isNaN(d)) return iso; const p={}; for(const x of _jkt.formatToParts(d)) p[x.type]=x.value; return `${+p.day} ${MONTHS[+p.month-1]} ${p.year} ${p.hour}:${p.minute}`; }
 function daysUntil(iso){ const d=localDate(iso); if(!d||isNaN(d)) return null; const t=new Date(); t.setHours(0,0,0,0); return Math.round((d-t)/864e5); }
+function daysBetween(a,b){ const x=localDate(a), y=localDate(b); return x&&y ? Math.round((x-y)/864e5) : null; }
+// ETD of a voyage: BNCT's "DD/MM/YYYY HH:MM" (already Belawan time, WIB) when it
+// has one, else the recorded date with no time.
+const DAYS=["Min","Sen","Sel","Rab","Kam","Jum","Sab"];
+function etdOf(dateIso, bnctEtd){
+  const m=/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})/.exec(bnctEtd||"");
+  return m ? {date:`${m[3]}-${m[2].padStart(2,"0")}-${m[1].padStart(2,"0")}`, time:`${m[4].padStart(2,"0")}:${m[5]}`}
+           : {date:dateIso||null, time:null};
+}
+function etdKey(e){ return e&&e.date ? e.date+"T"+(e.time||"23:59") : "9999"; }
+function etdMs(e){ return e&&e.date ? Date.parse(`${e.date}T${e.time||"23:59"}:00+07:00`)-Date.now() : null; }
+function fmtEtd(e){ if(!e||!e.date) return "—"; const d=localDate(e.date); return `${DAYS[d.getDay()]}, ${fmtDate(e.date)}${e.time?` ${e.time} WIB`:""}`; }
+function etdLeft(e){ const ms=etdMs(e); if(ms==null) return ""; if(ms<0) return "lewat";
+  return ms<48*36e5 ? `${Math.max(1,Math.round(ms/36e5))} jam lagi` : `${Math.floor(ms/864e5)} hari lagi`; }
+function etdSoon(e){ const ms=etdMs(e); return ms!=null && ms<=3*864e5; }
 function norm(s){ return (s||"").toUpperCase().replace(/[^A-Z0-9]/g,""); }
 // Fuzzy vessel+voyage matching — ports bnct._name_matches / _voyage_matches so
 // the PWA joins voyages the same way the server does (e.g. "26RY132N" ~ "132N").
@@ -635,6 +652,8 @@ function openDetail(id){ state.detailFrom = SUBVIEWS.has(state.view)?state.detai
 // Documents that need attention: a draft whose contents don't match the SI/INV
 // ("perlu revisi"), and a revision going on for more than 6 hours.
 const REVISION_HOURS = 6;
+const NO_ANSWER_HOURS = 24;   // a draft saved from email with no OK / revisi yet
+const MAIL_DOC_CODE = { peb:"peb_npe", npe:"peb_npe", coo:"coo", phyto:"phyto", fumi:"fumi", bl:"bl", insurance:"insurance" };   // mail_inbox.DOC_TYPES
 function revisionLate(it){ return it.status==="draft_revision" && it.updated_at && (Date.now()-new Date(asUTC(it.updated_at)))>REVISION_HOURS*36e5; }
 function needsRevision(it){ if(it.status!=="draft_received") return false; try { return JSON.parse(it.checks||"[]").some(c=>c.key==="content"&&!checkDone(it,c)); } catch { return false; } }
 function docAlerts(s){
@@ -644,24 +663,62 @@ function docAlerts(s){
           late.length?`<div class="kalert">⏰ Revisi &gt; ${REVISION_HOURS} jam: ${esc(late.join(", "))}</div>`:""].join("");
 }
 function progressOf(s){ const it=s.action_items||[]; return [it.filter(i=>DONE_STATUSES.has(i.status)).length, it.length]; }
-// Most-progressed voyage first: departed → departing → berthed → scheduled → not found → no vessel.
-const PHASE_RANK = { departed:0, departing:1, berthed:2, scheduled:3, notfound:4, novessel:5 };
+// How late a vessel is running now: its voyage at the berth vs that voyage's
+// carrier schedule. The voyages after it usually slip by about the same.
+function vesselDelay(vessel, scheds, mvs){
+  for(const m of mvs){
+    const r=readingOf(m); if(!r||!r.found||r.phase!=="alongside"||!nameMatches(vessel,m.vessel_name)) continue;
+    const sch=schedFor(scheds,m.vessel_name,m.voyage); const at=etdOf(null,r.etd).date;
+    const late=sch&&sch.etd_belawan&&at ? daysBetween(at,sch.etd_belawan) : null;
+    if(late>=1) return {days:late, voyage:m.voyage};
+  }
+  return null;
+}
+// Voyage checks against the carrier schedule (BNCT lists a voyage only days ahead).
+function voyageFlags(vessel, voyage, phase, etdDate, scheds, mvs){
+  if(!vessel||!voyage) return [];
+  const out=[], today=localYMD(), sch=schedFor(scheds,vessel,voyage);
+  if(phase==="notfound"){
+    const planned=(sch&&(sch.etd_belawan||sch.eta_belawan))||etdDate;
+    const gap=sch&&sch.etd_belawan&&etdDate ? daysBetween(etdDate,sch.etd_belawan) : null;
+    if(planned && planned<today) out.push(`⚠ Jadwal ${fmtDate(planned)} sudah lewat, tapi BNCT belum pernah mencatat voyage ini — cek booking/voyage`);
+    else if(gap!=null && Math.abs(gap)>2) out.push(`⚠ ETD tercatat ${fmtDate(etdDate)} beda ${Math.abs(gap)} hari dari jadwal pelayaran (ETD ${fmtDate(sch.etd_belawan)})`);
+    const late=vesselDelay(vessel,scheds,mvs);
+    if(late) out.push(`⏳ ${vessel} sedang terlambat ~${late.days} hari dari jadwal (voyage ${late.voyage}) — voyage ini kemungkinan ikut mundur`);
+  }
+  if(phase==="departed" && etdDate && etdDate>today) out.push(`⚠ Voyage ${voyage} sudah berangkat, tapi ETD tercatat ${fmtDate(etdDate)} — voyage di workbook salah?`);
+  return out;
+}
+// Reminders on a shipment: departed with documents still open; no container
+// numbers with the ETD 3 days or less away.
+function shipFlags(s, phase, etd){
+  const out=[], [done,total]=progressOf(s);
+  if(phase==="departed" && done<total) out.push(`🚢 Kapal sudah berangkat — ${total-done} dokumen belum selesai`);
+  const d=daysUntil(etd&&etd.date);
+  if(d!=null && d<=3 && !(s.containers||[]).some(c=>(c.container_no||"").trim())) out.push(`📦 Belum ada nomor kontainer — ETD ${d<0?"sudah lewat":d===0?"hari ini":`${d} hari lagi`}`);
+  return out;
+}
+const alertsHtml=(list)=>list.map(t=>`<div class="kalert">${esc(t)}</div>`).join("");
 function phaseMeta(k){ return PHASE_ORDER.find(p=>p[0]===k) || PHASE_ORDER.find(p=>p[0]==="notfound"); }
 async function renderList(){
-  const [{data:vessels, error}, rows] = await Promise.all([
+  const [{data:vessels, error}, rows, scheds] = await Promise.all([
     sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading"),
-    getActive() ]);
+    getActive(), getSchedules() ]);
   if(error) throw error;
   if(!rows.length){ $("views").innerHTML=`<div class="empty">Belum ada pengiriman aktif.</div>`; return; }
   const mvs=(vessels||[]).filter(v=>v.vessel_name&&v.voyage);
-  // same fuzzy vessel/voyage match + phase as the Monitor tab, so colors agree
-  const phaseFor=(s)=> (!s.vessel_name||!s.voyage) ? "novessel"
-    : phaseOf(mvs.find(m=>vesselMatches(s.vessel_name,s.voyage,m.vessel_name,m.voyage))||null);
   const lanes={};
-  for(const s of rows){ s._phase=phaseFor(s); (lanes[s.exporter_code]=lanes[s.exporter_code]||[]).push(s); }
-  const cmp=(a,b)=>PHASE_RANK[a._phase]-PHASE_RANK[b._phase]
-    || (a.etd_belawan||"9999").localeCompare(b.etd_belawan||"9999")
-    || (a.sequence_number||0)-(b.sequence_number||0);
+  for(const s of rows){
+    // same fuzzy vessel/voyage match + phase as the Monitor tab, so colors agree
+    const mv=s.vessel_name&&s.voyage ? mvs.find(m=>vesselMatches(s.vessel_name,s.voyage,m.vessel_name,m.voyage))||null : null;
+    const r=readingOf(mv);
+    s._phase=(!s.vessel_name||!s.voyage) ? "novessel" : phaseOf(mv);
+    s._etd=etdOf(s.etd_belawan, r&&r.found?r.etd:null);
+    s._flags=shipFlags(s,s._phase,s._etd).concat(voyageFlags(s.vessel_name,s.voyage,s._phase,s.etd_belawan,scheds,mvs));
+    (lanes[s.exporter_code]=lanes[s.exporter_code]||[]).push(s);
+  }
+  // most urgent (earliest ETD, to the hour) first
+  const cmp=(a,b)=>etdKey(a._etd).localeCompare(etdKey(b._etd)) || (a.sequence_number||0)-(b.sequence_number||0);
   const board=el(`<div class="kanban" data-sk="board"></div>`);
   for(const code of Object.keys(lanes).sort()){
     const list=lanes[code].sort(cmp);
@@ -684,13 +741,14 @@ function kanbanCard(s){
   const dest=[s.destination_port,s.destination_country].filter(Boolean).join(", ");
   const c=el(`<div class="kcard tap" style="border-top-color:${phaseColor}" title="${esc(phaseLabel)}">
     <div class="rowtop">${badge(s.exporter_code,s.sequence_number,s.iso)}<span class="vvlabel">${esc([s.vessel_name,s.voyage].filter(Boolean).join(" ")||"(tanpa kapal)")}</span></div>
+    <div class="kline"><span>ETD</span><b class="${etdSoon(s._etd)?"etdsoon":""}">${esc(fmtEtd(s._etd))}${s._etd.date?` · ${etdLeft(s._etd)}`:""}</b></div>
     <div class="kline"><span>Booking/DO</span><b>${esc(s.booking_number||"—")}</b></div>
     <div class="kline"><span>Party</span><b>${s.container_quantity||"?"} × ${esc(s.container_size_short||"?")}</b></div>
     <div class="kline"><span>Tujuan</span><b>${esc(dest||"—")}</b></div>
     <div class="kstats">
       <span class="${total&&done===total?"on":""}">✅ ${done}/${total} item</span>
       <span class="${conts.length&&gated===conts.length?"on":""}">📦 ${conts.length?`${gated}/${conts.length}`:"—"} gate-in</span>
-    </div>${docAlerts(s)}
+    </div>${docAlerts(s)}${alertsHtml(s._flags||[])}
     ${(s.notes||"").trim()?`<div class="knote${openNotes.has(s.id)?" open":""}">📝 ${esc(s.notes.trim())}</div><button class="kmore hidden">${openNotes.has(s.id)?"Tutup":"Selengkapnya"}</button>`:""}</div>`);
   const more=c.querySelector(".kmore");
   if(more) more.onclick=(e)=>{ e.stopPropagation();          // don't open the shipment
@@ -701,13 +759,25 @@ function kanbanCard(s){
 
 // -- SHIPMENT DETAIL ------------------------------------------------------
 async function renderDetail(id){
-  const [{data:s, error}, chk, chkFound] = await Promise.all([
+  const [{data:s, error}, chk, chkFound, {data:vessels}, scheds, {data:savedDrafts}] = await Promise.all([
     sb.from("shipments").select("*,action_items(*),containers(*)").eq("id",id).single(),
     sb.from("bnct_checks").select("*").eq("shipment_id",id).order("checked_at",{ascending:false}).limit(1),
     // the last check where BNCT still listed the ship — kept after it departs
     sb.from("bnct_checks").select("*").eq("shipment_id",id).eq("found",1).order("checked_at",{ascending:false}).limit(1),
+    sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading"),
+    getSchedules(),
+    // drafts the bot saved from email: the team should answer (OK / revisi) within a day
+    sb.from("mail_queue").select("doc_type,decided_at,filename").eq("shipment_id",id).eq("status","saved").eq("stage","draft"),
   ]);
   if(error) throw error;
+  const mvs=(vessels||[]).filter(v=>v.vessel_name&&v.voyage);
+  const mv=s.vessel_name&&s.voyage ? mvs.find(m=>vesselMatches(s.vessel_name,s.voyage,m.vessel_name,m.voyage))||null : null;
+  const phase=(!s.vessel_name||!s.voyage) ? "novessel" : phaseOf(mv);
+  const lastDraft={};   // item code -> newest saved draft
+  for(const d of savedDrafts||[]){ const code=MAIL_DOC_CODE[d.doc_type];
+    if(code && d.decided_at && (!lastDraft[code] || d.decided_at>lastDraft[code].decided_at)) lastDraft[code]=d; }
+  const noAnswer=(it)=>{ const d=lastDraft[it.code];
+    return it.status==="draft_received" && d && Date.now()-new Date(asUTC(d.decided_at))>NO_ANSWER_HOURS*36e5 ? d : null; };
   const items=(s.action_items||[]).sort((a,b)=>(a.position||0)-(b.position||0)||(a.created_at||"").localeCompare(b.created_at||""));
   const conts=(s.containers||[]).sort((a,b)=>(a.container_no||"").localeCompare(b.container_no||""));
   const done=items.filter(i=>DONE_STATUSES.has(i.status)).length, total=items.length;
@@ -720,17 +790,19 @@ async function renderDetail(id){
   // carrier pre-schedule only until BNCT has ever listed the voyage — then BNCT's
   // dates win, even after departure when BNCT drops it
   const bnctSeen=!!lastFound || s.etd_source==="bnct";
-  const sched=bnctSeen ? null : schedFor(await getSchedules(), s&&s.vessel_name, s&&s.voyage);
+  const sched=bnctSeen ? null : schedFor(scheds, s&&s.vessel_name, s&&s.voyage);
   const bnct = leftPortal
     ? { color:"#7c3aed", status:"Sudah berangkat — tidak lagi di portal BNCT", detail:[] }
     : describeRecord(chkRow);
   const checkedAt = chkRow?chkRow.checked_at:null;
+  const etd=etdOf(s.etd_belawan, shownRow&&shownRow.found?shownRow.etd:null);
+  const flags=s.status==="completed" ? [] : shipFlags(s,phase,etd).concat(voyageFlags(s.vessel_name,s.voyage,phase,s.etd_belawan,scheds,mvs));
   $("title").textContent = `${s.exporter_code}${s.sequence_number}${s.iso?" · ISO":""}`;
   const w=document.createElement("div");
 
   // header card
   w.appendChild(el(`<div class="card">
-    <div class="rowtop">${badge(s.exporter_code,s.sequence_number,s.iso)}<span class="etd ${(daysUntil(s.etd_belawan)??9)<=3?"soon":""}">ETD ${fmtDate(s.etd_belawan)}</span></div>
+    <div class="rowtop">${badge(s.exporter_code,s.sequence_number,s.iso)}<span class="etd ${etdSoon(etd)?"soon":""}">ETD ${esc(fmtEtd(etd))}${etd.date?` · ${esc(etdLeft(etd))}`:""}</span></div>
     <div class="vessel" style="font-size:17px">${esc([s.vessel_name,s.voyage].filter(Boolean).join(" ")||"(tanpa kapal)")}</div>
     <div class="metaline">${done} dari ${total} item final</div>
     <div class="kv" style="margin-top:8px"><b>Tujuan</b><span>${esc(s.destination_port||"—")}${s.destination_country?", "+esc(s.destination_country):""}</span></div>
@@ -769,6 +841,7 @@ async function renderDetail(id){
   if(s.autosave_paused) w.appendChild(el(`<div class="banner">⏸ Simpan otomatis dijeda — lampiran email untuk pengiriman ini masuk ke Kotak Masuk, tidak disimpan ke folder.</div>`));
   w.appendChild(acts);
 
+  for(const f of flags) w.appendChild(el(`<div class="banner" style="color:var(--danger)">${esc(f)}</div>`));
   if(s.quarantine_required) w.appendChild(el(`<div class="banner">⚠ Karantina diperlukan — pastikan Fumi/Phyto/COO diproses.</div>`));
 
   // BNCT panel
@@ -796,7 +869,7 @@ async function renderDetail(id){
     ic.appendChild(all);
   }
   for(const it of items){
-    const row=el(`<div class="item il" style="border-left-color:${STATUS_COLOR[it.status]||"#6b7280"}"><div class="t">${esc(it.title)}${it.is_custom?' <span class="muted">(tambahan)</span>':""}<div class="metaline" style="font-size:11px">Status sejak ${fmtDT(it.updated_at||it.created_at)}${revisionLate(it)?` · <b style="color:var(--danger)">⏰ revisi &gt; ${REVISION_HOURS} jam</b>`:""} · <button class="linkbtn histbtn" style="font-size:11px;padding:0">riwayat</button></div><div class="hist"></div>${autoEvidence(it)}${mailEvidence(it)}${checklist(it)}</div></div>`);
+    const row=el(`<div class="item il" style="border-left-color:${STATUS_COLOR[it.status]||"#6b7280"}"><div class="t">${esc(it.title)}${it.is_custom?' <span class="muted">(tambahan)</span>':""}<div class="metaline" style="font-size:11px">Status sejak ${fmtDT(it.updated_at||it.created_at)}${revisionLate(it)?` · <b style="color:var(--danger)">⏰ revisi &gt; ${REVISION_HOURS} jam</b>`:""}${(d=>d?` · <b style="color:var(--danger)" title="${esc(d.filename||"")}">⏰ belum ada tanggapan &gt; 1 hari (draft dari email ${fmtDT(d.decided_at)})</b>`:"")(noAnswer(it))} · <button class="linkbtn histbtn" style="font-size:11px;padding:0">riwayat</button></div><div class="hist"></div>${autoEvidence(it)}${mailEvidence(it)}${checklist(it)}</div></div>`);
     const sel=el(`<select class="status">${STATUS.map(([v,l])=>`<option value="${v}" ${it.status===v?"selected":""}>${l}</option>`).join("")}</select>`);
     sel.onchange=async ()=>{
       const {error}=await sb.from("action_items").update({status:sel.value,updated_at:nowIso()}).eq("id",it.id); toast(error?"Gagal: "+error.message:"Status disimpan"); if(!error){ it.status=sel.value; row.style.borderLeftColor=STATUS_COLOR[sel.value]; } };
@@ -967,38 +1040,46 @@ async function renderMonitor(){
   }
   if(!Object.keys(byPhase).length && !novessel.length){ $("views").innerHTML=`<div class="empty">Belum ada pengiriman atau kapal dipantau.</div>`; return; }
   const w=document.createElement("div");
-  const manage=el(`<div class="savebar" style="justify-content:flex-end;margin:-2px 0 6px"><button class="iconbtn">🚢 Kelola Kapal</button></div>`);
-  manage.querySelector("button").onclick=()=>nav("vessels");
-  w.appendChild(manage);
-  for(const [key,label,color] of PHASE_ORDER){
-    if(key==="novessel"){
-      if(!novessel.length) continue;
-      w.appendChild(el(`<div class="grouphdr" style="color:${color}">${label} · ${novessel.length}</div>`));
-      const card=el(`<div class="card"></div>`);
-      novessel.sort(shipSort).forEach(s=>card.appendChild(shipMiniRow(s)));
-      w.appendChild(card); continue;
-    }
-    const list=(byPhase[key]||[]).sort((a,b)=>{ const da=daysUntil(a.etd), db=daysUntil(b.etd); return ((da==null)-(db==null))||((da??0)-(db??0)); });
-    if(!list.length) continue;
-    w.appendChild(el(`<div class="grouphdr" style="color:${color}">${label} · ${list.length}</div>`));
-    for(const v of list){
-      const r=readingOf(v.mv); const d=daysUntil(v.etd);
-      const card=el(`<div class="card">
-        <div style="display:flex;align-items:center;gap:8px">
-          <span class="dot" style="background:${color}"></span>
-          <b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(v.vessel)} · ${esc(v.voyage)}</b>
-          <span class="etd ${d!=null&&d<=3?"soon":""}">${fmtDate(v.etd)}${d!=null&&d>=0?` · ${d}h`:""}</span>
-        </div>
-        ${(sch=>sch&&v.phase==="notfound"?`<div class="metaline">🗓️ Perkiraan pelayaran: ${esc(schedText(sch))}</div>`:"")(schedFor(scheds,v.vessel,v.voyage))}
-        ${carrierLink(v,scheds)}
-        <div class="bnctslot"></div>
-        <div class="holder" style="margin-top:8px"></div></div>`);
-      const tbl=bnctTable(r); if(tbl) card.querySelector(".bnctslot").appendChild(tbl);
-      const holder=card.querySelector(".holder");
-      if(v.ships.length) v.ships.sort(shipSort).forEach(s=>holder.appendChild(shipMiniRow(s)));
-      else holder.appendChild(el(`<div class="metaline">Tidak ada pengiriman aktif — dipantau saja.</div>`));
-      w.appendChild(card);
-    }
+  // One list, most urgent ETD first; departed voyages hidden unless asked for.
+  let showDeparted=false; try { showDeparted=localStorage.getItem("showDeparted")==="1"; } catch {}
+  const all=[].concat(...Object.values(byPhase));
+  for(const v of all){ const r=readingOf(v.mv); v.etdx=etdOf(v.etd, r&&r.found?r.etd:null); }
+  const nDeparted=all.filter(v=>v.phase==="departed").length;
+  const list=all.filter(v=>showDeparted||v.phase!=="departed").sort((a,b)=>etdKey(a.etdx).localeCompare(etdKey(b.etdx)));
+  const bar=el(`<div class="savebar" style="justify-content:space-between;margin:-2px 0 6px">
+    <button class="iconbtn" data-dep>${showDeparted?"Sembunyikan":"Tampilkan"} yang sudah berangkat (${nDeparted})</button>
+    <button class="iconbtn" data-mng>🚢 Kelola Kapal</button></div>`);
+  bar.querySelector("[data-mng]").onclick=()=>nav("vessels");
+  bar.querySelector("[data-dep]").onclick=()=>{ try { localStorage.setItem("showDeparted", showDeparted?"0":"1"); } catch {} nav("monitor",null,false,true); };
+  w.appendChild(bar);
+  for(const v of list){
+    const [,label,color]=phaseMeta(v.phase); const r=readingOf(v.mv);
+    const flags=voyageFlags(v.vessel,v.voyage,v.phase,v.etd,scheds,monitored)
+      .concat(...v.ships.map(s=>shipFlags(s,v.phase,v.etdx).map(t=>`${s.exporter_code}${s.sequence_number}: ${t}`)));
+    const card=el(`<div class="card">
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="dot" style="background:${color}"></span>
+        <b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(v.vessel)} · ${esc(v.voyage)}</b>
+        <span class="etd ${etdSoon(v.etdx)?"soon":""}">${esc(fmtEtd(v.etdx))}</span>
+      </div>
+      <div class="metaline"><span style="color:${color};font-weight:600">${esc(label)}</span>${v.etdx.date?` · ETD ${esc(etdLeft(v.etdx))}`:""}</div>
+      ${(sch=>sch&&v.phase==="notfound"?`<div class="metaline">🗓️ Perkiraan pelayaran: ${esc(schedText(sch))}</div>`:"")(schedFor(scheds,v.vessel,v.voyage))}
+      ${alertsHtml(flags)}
+      ${carrierLink(v,scheds)}
+      <div class="bnctslot"></div>
+      <div class="holder" style="margin-top:8px"></div></div>`);
+    const tbl=bnctTable(r); if(tbl) card.querySelector(".bnctslot").appendChild(tbl);
+    const holder=card.querySelector(".holder");
+    if(v.ships.length) v.ships.sort(shipSort).forEach(s=>holder.appendChild(shipMiniRow(s)));
+    else holder.appendChild(el(`<div class="metaline">Tidak ada pengiriman aktif — dipantau saja.</div>`));
+    w.appendChild(card);
+  }
+  if(novessel.length){
+    const [,label,color]=phaseMeta("novessel");
+    w.appendChild(el(`<div class="grouphdr" style="color:${color}">${label} · ${novessel.length}</div>`));
+    const card=el(`<div class="card"></div>`);
+    novessel.sort(shipSort).forEach(s=>card.appendChild(shipMiniRow(s)));
+    w.appendChild(card);
   }
   $("views").innerHTML=""; $("views").appendChild(w);
 }

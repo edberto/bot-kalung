@@ -84,6 +84,10 @@ check("a month/day before today rolls into next year",
       ev[1]["eta_belawan"] == "2027-01-05")
 check("Evergreen lists no closing time", ev[0]["closing_at"] is None)
 check("'---' is no date", sailing_schedule._mmdd("---", date(2026, 9, 28)) is None)
+check("a row a few weeks old stays this year (0815-135N was dated 2027-11-19)",
+      sailing_schedule._mmdd("11/19", date(2026, 12, 4)) == "2026-11-19")
+check("January seen in December is next year",
+      sailing_schedule._mmdd("01/05", date(2026, 12, 4)) == "2027-01-05")
 
 # ---- Maersk (maersklinelimited.com): any active shipment's vessel it lists ----
 from datetime import date as _date
