@@ -15,6 +15,9 @@ Rules (confirmed with the user, 2026-08):
   stray outlier (an old folder far below, or a folder jumped ahead of the run)
   is skipped. Sequences come from the folder's numeric prefix (the source of
   truth), not the workbook, which is sometimes misnumbered.
+* Placeholder — a folder named with "PENDING" (made ahead, holding a workbook
+  copied from another shipment) is never imported; it still counts for the
+  run, and is imported once "PENDING" is dropped from its name.
 * Delta — a `(code, seq)` already in the registry is left alone (updates and
   deletions are manual), so each scan only adds newly-eligible folders.
 """
@@ -162,6 +165,9 @@ def scan(drive_root, year: int, registered: set[tuple[str, int]],
             candidate = slot[seq]
             ref = getattr(candidate.folder, "ref", None) or str(candidate.folder)
             if (code, seq) in registered and orphans.get((code, seq), ref) == ref:
+                continue
+            if "PENDING" in candidate.folder.name.upper():
+                result.report.append(f"{candidate.label}: folder PENDING, belum dibaca")
                 continue
             if is_done(candidate.folder):
                 result.done.append(candidate)

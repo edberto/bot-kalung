@@ -182,6 +182,17 @@ with tempfile.TemporaryDirectory() as tmp:
     check("still-new shipments are imported on a delta scan",
           "AMJ3" in delta_imported and "NIT2" in delta_imported)
 
+with tempfile.TemporaryDirectory() as tmp:
+    amj = Path(tmp) / "AMJ" / "2026"
+    make_shipment(amj, "1.5x40-karachi", "AMJ01")
+    make_shipment(amj, "2.PENDING-2x40-KARACHI", "AMJ36")     # placeholder, copied workbook
+    make_shipment(amj, "3.5x40-karachi", "AMJ03")
+    pending = scanner.scan(Path(tmp), 2026, set())
+    labels = {c.label for c in pending.to_import}
+    check("a PENDING folder is not imported, the run continues past it",
+          labels == {"AMJ1", "AMJ3"})
+    check("...and the report says why", any("AMJ2" in n and "PENDING" in n for n in pending.report))
+
 
 print()
 if failures:
