@@ -512,7 +512,7 @@ function askInput({title, type="text", value="", placeholder=""}){
 }
 
 // -- app state ------------------------------------------------------------
-const state = { view:"list", email:null, active:null, all:null, due:null, detailFrom:"list",
+const state = { view:"list", email:null, active:null, all:null, due:null, 
                 cal:{y:null,m:null,sel:null} };
 
 // -- auth -----------------------------------------------------------------
@@ -524,7 +524,26 @@ $("loginForm").addEventListener("submit", async (e)=>{
   state.email = data.user?.email || null; showApp();
 });
 $("refreshBtn").addEventListener("click", ()=>{ state.active=state.all=state.due=null; nav(state.view, state.param); refreshBadge(); });   // keep the open shipment/note
-$("backBtn").addEventListener("click", ()=>nav(state.detailFrom));
+// Back = the page you were on before (and its scroll), like the phone's own back
+// gesture: each sub-page gets a browser history entry; a bottom tab clears them.
+const backStack=[];   // [{view, param, snap}] — the pages behind the current one
+let ignorePop=false;
+function trackPage(view, param){
+  if(view===state.view && param===state.param) return;            // a re-render, not a move
+  if(SUBVIEWS.has(view)){
+    if(state.view) backStack.push({view:state.view, param:state.param, snap:scrollSnap()});
+    history.pushState({kalung:backStack.length}, "");
+  } else if(backStack.length){                                     // a tab: drop the trail
+    ignorePop=true; history.go(-backStack.length); backStack.length=0;
+  }
+}
+window.addEventListener("popstate", async ()=>{
+  if(ignorePop){ ignorePop=false; return; }
+  const prev=backStack.pop(); if(!prev) return;
+  await nav(prev.view, prev.param, false, false, true);
+  scrollRestore(prev.snap);
+});
+$("backBtn").addEventListener("click", ()=>{ backStack.length ? history.back() : nav("status"); });
 document.querySelectorAll("#tabbar button").forEach(b=>b.addEventListener("click", ()=>nav(b.dataset.tab)));
 
 async function boot(){
@@ -614,14 +633,17 @@ function isClockSkewError(e){ return /issued at future|before issued|clock|jw[st
 function scrollSnap(){ const m={_win:window.scrollY}; document.querySelectorAll("[data-sk]").forEach(e=>m[e.dataset.sk]=[e.scrollLeft,e.scrollTop]); return m; }
 function scrollRestore(m){ document.querySelectorAll("[data-sk]").forEach(e=>{ const v=m[e.dataset.sk]; if(v){ e.scrollLeft=v[0]; e.scrollTop=v[1]; } }); window.scrollTo(0,m._win); }
 
-async function nav(view, param, _retried, quiet){
+async function nav(view, param, _retried, quiet, _back){
+  if(!quiet && !_retried && !_back) trackPage(view, param);
   state.view = view; state.param = param;   // the open shipment/note id, for ↻
   $("title").textContent = TITLES[view] || "Bot Kalung";
   $("backBtn").classList.toggle("hidden", !SUBVIEWS.has(view));
   document.querySelectorAll("#tabbar button").forEach(b=>b.classList.toggle("on", b.dataset.tab===view));
   $("views").classList.toggle("wide", view==="list");
   const snap = quiet ? scrollSnap() : null;
-  if(!quiet){ $("views").innerHTML = `<div class="spin">Memuat…</div>`; window.scrollTo(0,0); }
+  // the spinner only when loading is slow: cached pages swap in without a blank flash
+  const spin = quiet ? null : setTimeout(()=>{ if(state.view===view) $("views").innerHTML=`<div class="spin">Memuat…</div>`; }, 250);
+  if(!quiet) window.scrollTo(0,0);
   try {
     if(view==="status") await renderStatus();
     else if(view==="list") await renderList();
@@ -639,8 +661,10 @@ async function nav(view, param, _retried, quiet){
     else if(view==="vessels") await renderManageVessels();
     else if(view==="scan") await renderScan();
     else if(view==="inbox") await renderInbox();
+    clearTimeout(spin);
     if(snap) scrollRestore(snap);
   } catch(e){
+    clearTimeout(spin);
     if(!_retried && isClockSkewError(e)){
       try { await sb.auth.refreshSession(); } catch(_){}
       await new Promise(r=>setTimeout(r, 1500));
@@ -650,7 +674,7 @@ async function nav(view, param, _retried, quiet){
     $("views").innerHTML = `<div class="empty">Gagal memuat: ${esc(e.message||e)}</div>`;
   }
 }
-function openDetail(id){ state.detailFrom = SUBVIEWS.has(state.view)?state.detailFrom:state.view; nav("detail", id); }
+function openDetail(id){ nav("detail", id); }
 
 // -- ACTIVE LIST ----------------------------------------------------------
 // Documents that need attention: a draft whose contents don't match the SI/INV
@@ -1527,7 +1551,7 @@ function noteCard(n, {active, shipBy, replies=0, compact=false}){
   if(compact) card.onclick=()=>openNote(n.id);
   return card;
 }
-function openNote(id){ state.detailFrom="forum"; nav("note", id); }
+function openNote(id){ nav("note", id); }
 
 function noteModal(existing){
   return getActive().then(active=>new Promise((resolve)=>{
