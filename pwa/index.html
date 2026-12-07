@@ -284,6 +284,7 @@
   </header>
   <main id="views"><div class="spin">Memuat…</div></main>
   <nav id="tabbar">
+    <button data-tab="status"><span class="ic">🚨</span>Status<span class="tabbadge hidden" id="statusBadge">0</span></button>
     <button data-tab="monitor"><span class="ic">🚢</span>Monitor</button>
     <button data-tab="list"><span class="ic">📦</span>Aktif</button>
     <button data-tab="calendar"><span class="ic">📅</span>Kalender</button>
@@ -533,13 +534,13 @@ async function boot(){
   if(session){ state.email = session.user?.email || null; showApp(); }
   else $("login").classList.remove("hidden");
 }
-function showApp(){ $("splash").classList.add("hidden"); $("login").classList.add("hidden"); $("app").classList.remove("hidden"); nav("monitor"); refreshBadge(); refreshForumBadge(); subscribeRealtime(); }
+function showApp(){ $("splash").classList.add("hidden"); $("login").classList.add("hidden"); $("app").classList.remove("hidden"); nav("status"); refreshBadge(); refreshForumBadge(); subscribeRealtime(); }
 
 // -- data loaders (cached in state) --------------------------------------
 async function getActive(){
   if(state.active) return state.active;
   const { data, error } = await sb.from("shipments")
-    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,action_items(status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
+    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,action_items(code,status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
     .eq("status","active");
   if(error) throw error;
   state.active = data||[]; return state.active;
@@ -576,7 +577,7 @@ async function refreshForumBadge(){
 
 // -- realtime: live sync across clients -----------------------------------
 let rtDebounce=null;
-const RT_LIST_VIEWS = new Set(["monitor","list","calendar","notif","forum","audit","history","vessels","inbox"]);
+const RT_LIST_VIEWS = new Set(["status","monitor","list","calendar","notif","forum","audit","history","vessels","inbox"]);
 function onRemoteChange(){
   clearTimeout(rtDebounce);
   rtDebounce=setTimeout(()=>{
@@ -590,14 +591,16 @@ function onRemoteChange(){
 function subscribeRealtime(){
   if(state.rtOn) return; state.rtOn=true;
   const ch=sb.channel("app-changes");
-  for(const t of ["shipments","action_items","containers","notifications","monitored_vessels","board_notes"])
+  for(const t of ["shipments","action_items","containers","notifications","monitored_vessels","board_notes"])   // mail_queue: the minute refresh covers drafts
     ch.on("postgres_changes",{event:"*",schema:"public",table:t},onRemoteChange);
   ch.subscribe();
   document.addEventListener("visibilitychange",()=>{ if(!document.hidden) onRemoteChange(); });
+  // Status also ages by the clock alone (ETD countdown, draft > 1 day): refresh it each minute
+  setInterval(()=>{ if(state.view==="status" && !document.hidden) onRemoteChange(); }, 60000);
 }
 
 // -- router ---------------------------------------------------------------
-const TITLES = { monitor:"Monitor", list:"Pengiriman Aktif", calendar:"Kalender",
+const TITLES = { status:"Perlu Perhatian", monitor:"Monitor", list:"Pengiriman Aktif", calendar:"Kalender",
   notif:"Notifikasi", more:"Lainnya", history:"Riwayat", search:"Cari", audit:"Log Aktivitas",
   settings:"Pengaturan", forum:"Forum", note:"Catatan", vessels:"Kelola Kapal", scan:"Pindai Folder", inbox:"Kotak Masuk", detail:"Pengiriman" };
 const SUBVIEWS = new Set(["detail","history","search","audit","settings","forum","note","vessels","scan"]);
@@ -620,7 +623,8 @@ async function nav(view, param, _retried, quiet){
   const snap = quiet ? scrollSnap() : null;
   if(!quiet){ $("views").innerHTML = `<div class="spin">Memuat…</div>`; window.scrollTo(0,0); }
   try {
-    if(view==="list") await renderList();
+    if(view==="status") await renderStatus();
+    else if(view==="list") await renderList();
     else if(view==="detail") await renderDetail(param);
     else if(view==="monitor") await renderMonitor();
     else if(view==="calendar") await renderCalendar();
@@ -730,14 +734,13 @@ function shipFlags(s, phase, etd){
 }
 const alertsHtml=(list)=>list.map(t=>`<div class="kalert">${esc(t)}</div>`).join("");
 function phaseMeta(k){ return PHASE_ORDER.find(p=>p[0]===k) || PHASE_ORDER.find(p=>p[0]==="notfound"); }
-async function renderList(){
+// Phase, ETD and reminders of each active shipment — shared by Aktif and Status
+async function annotatedActive(){
   const [{data:vessels, error}, rows, scheds, hist] = await Promise.all([
     sb.from("monitored_vessels").select("vessel_name,voyage,state,last_phase,last_found,last_departing,last_reading"),
     getActive(), getSchedules(), getAllShipments() ]);
   if(error) throw error;
-  if(!rows.length){ $("views").innerHTML=`<div class="empty">Belum ada pengiriman aktif.</div>`; return; }
   const mvs=(vessels||[]).filter(v=>v.vessel_name&&v.voyage);
-  const lanes={};
   for(const s of rows){
     // same fuzzy vessel/voyage match + phase as the Monitor tab, so colors agree
     const mv=s.vessel_name&&s.voyage ? mvs.find(m=>vesselMatches(s.vessel_name,s.voyage,m.vessel_name,m.voyage))||null : null;
@@ -745,10 +748,36 @@ async function renderList(){
     s._phase=(!s.vessel_name||!s.voyage) ? "novessel" : phaseOf(mv);
     s._etd=etdOf(s.etd_belawan, r&&r.found?r.etd:null);
     s._flags=shipFlags(s,s._phase,s._etd).concat(voyageFlags(s.vessel_name,s.voyage,s._phase,s.etd_belawan,scheds,mvs,hist));
-    (lanes[s.exporter_code]=lanes[s.exporter_code]||[]).push(s);
   }
-  // most urgent (earliest ETD, to the hour) first
-  const cmp=(a,b)=>etdKey(a._etd).localeCompare(etdKey(b._etd)) || (a.sequence_number||0)-(b.sequence_number||0);
+  return rows;
+}
+// most urgent (earliest ETD, to the hour) first
+const byEtd=(a,b)=>etdKey(a._etd).localeCompare(etdKey(b._etd)) || (a.sequence_number||0)-(b.sequence_number||0);
+// Status: every active shipment that needs something now — ETD within 3 days,
+// a reminder, a revision, or an emailed draft with no answer after a day.
+async function renderStatus(){
+  const [rows, {data:drafts}] = await Promise.all([ annotatedActive(),
+    sb.from("mail_queue").select("shipment_id,doc_type,decided_at").eq("status","saved").eq("stage","draft") ]);
+  const newest={};   // shipment|item code -> newest saved draft
+  for(const d of drafts||[]){ const k=d.shipment_id+"|"+MAIL_DOC_CODE[d.doc_type];
+    if(MAIL_DOC_CODE[d.doc_type] && d.decided_at && !(newest[k]>d.decided_at)) newest[k]=d.decided_at; }
+  const list=rows.filter(s=>{
+    for(const it of s.action_items||[]){ const at=newest[s.id+"|"+it.code];
+      if(it.status==="draft_received" && at && Date.now()-new Date(asUTC(at))>NO_ANSWER_HOURS*36e5)
+        s._flags.push(`⏰ ${it.title}: draft belum ditanggapi > 1 hari`); }
+    return s._flags.length || docAlerts(s) || (s._phase!=="departed" && etdSoon(s._etd));
+  }).sort(byEtd);
+  const b=$("statusBadge"); b.textContent=list.length; b.classList.toggle("hidden",!list.length);
+  const wrap=el(`<div><div class="muted" style="margin-bottom:10px">${list.length?`${list.length} pengiriman perlu perhatian`:"✅ Semua aman — tidak ada yang mendesak"} · diperbarui ${fmtDT(new Date().toISOString())}</div></div>`);
+  list.forEach(s=>wrap.appendChild(kanbanCard(s)));
+  $("views").innerHTML=""; $("views").appendChild(wrap);
+}
+async function renderList(){
+  const rows=await annotatedActive();
+  if(!rows.length){ $("views").innerHTML=`<div class="empty">Belum ada pengiriman aktif.</div>`; return; }
+  const lanes={};
+  for(const s of rows) (lanes[s.exporter_code]=lanes[s.exporter_code]||[]).push(s);
+  const cmp=byEtd;
   const board=el(`<div class="kanban" data-sk="board"></div>`);
   for(const code of Object.keys(lanes).sort()){
     const list=lanes[code].sort(cmp);
