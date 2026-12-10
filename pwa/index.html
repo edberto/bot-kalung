@@ -600,7 +600,7 @@ const RT_LIST_VIEWS = new Set(["status","monitor","list","calendar","notif","for
 function onRemoteChange(){
   clearTimeout(rtDebounce);
   rtDebounce=setTimeout(()=>{
-    state.active=state.all=state.due=null;
+    state.active=state.all=state.due=state.searchable=null;
     // quiet: re-render in place — no spinner, scroll kept — so a background poll
     // doesn't look like a page refresh. detail/note/search left alone (may be mid-edit)
     if(RT_LIST_VIEWS.has(state.view)) nav(state.view, undefined, false, true);
@@ -1453,16 +1453,27 @@ async function renderHistory(){
 }
 
 // -- SEARCH ---------------------------------------------------------------
+// Every shipment, completed ones too — Cari looks through the history
+async function getSearchable(){
+  if(state.searchable) return state.searchable;
+  const { data, error } = await sb.from("shipments")
+    .select("id,exporter_code,sequence_number,status,completed_at,vessel_name,voyage,destination_port,container_quantity,container_size_short,booking_number,iso,containers(container_no)");
+  if(error) throw error;
+  state.searchable=(data||[]).sort((a,b)=>(a.status==="active"?0:1)-(b.status==="active"?0:1) || (b.completed_at||"").localeCompare(a.completed_at||""));
+  return state.searchable;
+}
 async function renderSearch(){
-  const active = await getActive();
+  const active = await getSearchable();
   const w=document.createElement("div");
   // One field per search type, so a "40" typed as a container fragment doesn't
   // also pull in every 40' party.
+  // several numbers at once, comma-separated ("OOLU6688731, TCNU 5552965")
+  const terms=(raw)=>raw.split(/[,;\n]+/).map(norm).filter(t=>t.length>=3);
   const TYPES = {
-    container:{ ph:'Nomor kontainer (mis. "CMAU", "8513405")',
-      hit:(s,q)=>{ const n=(s.containers||[]).map(c=>c.container_no).find(n=>norm(n).includes(q)); return n&&`Kontainer ${n}`; } },
+    container:{ ph:'Nomor kontainer, boleh beberapa dipisah koma',
+      hit:(s,q,raw)=>{ const ns=(s.containers||[]).map(c=>c.container_no).filter(n=>terms(raw).some(t=>norm(n).includes(t))); return ns.length&&`Kontainer ${ns.join(", ")}`; } },
     booking:{ ph:'Nomor booking / DO (mis. "2318229000")',
-      hit:(s,q)=>norm(s.booking_number).includes(q) && `Booking ${s.booking_number}` },
+      hit:(s,q,raw)=>terms(raw).some(t=>norm(s.booking_number).includes(t)) && `Booking ${s.booking_number}` },
     party:{ ph:'Party (mis. "10", "40", "10x40")',
       hit:(s,q,raw)=>(String(s.container_quantity)===raw.trim() || norm(`${s.container_quantity}X${s.container_size_short||""}`).includes(q))
         && `Party ${s.container_quantity} × ${s.container_size_short||"?"}` },
@@ -1478,9 +1489,9 @@ async function renderSearch(){
     if(!q){ res.innerHTML=`<div class="empty">Ketik untuk mencari.</div>`; return; }
     const rows=[];
     for(const s of active){ const why=t.hit(s,q,raw); if(why) rows.push([s,why]); }
-    res.innerHTML = rows.length?"":`<div class="empty">Tidak ada pengiriman ditemukan.</div>`;
+    res.innerHTML = rows.length?"":`<div class="empty">Tidak ada pengiriman ditemukan (aktif maupun selesai).</div>`;
     for(const [s,why] of rows){
-      const c=el(`<div class="card tap"><div class="rowtop">${badge(s.exporter_code,s.sequence_number,s.iso)}<span class="metaline" style="margin-left:auto">${esc(why)}</span></div>
+      const c=el(`<div class="card tap"><div class="rowtop">${badge(s.exporter_code,s.sequence_number,s.iso)}${s.status!=="active"?`<span class="muted" style="margin-left:6px;font-size:12px">Selesai${s.completed_at?" "+esc(fmtDate(s.completed_at)):""}</span>`:""}<span class="metaline" style="margin-left:auto">${esc(why)}</span></div>
         <div class="metaline">${esc([s.vessel_name,s.voyage].filter(Boolean).join(" ")||"(tanpa kapal)")} · ${esc(s.destination_port||"—")} · ${s.container_quantity} × ${esc(s.container_size_short||"?")}</div></div>`);
       c.onclick=()=>openDetail(s.id); res.appendChild(c);
     }
