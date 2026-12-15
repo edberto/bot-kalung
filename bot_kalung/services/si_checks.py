@@ -34,8 +34,9 @@ _FULL_DATE = re.compile(r"\b\d{1,2}\s*[-/ ]\s*(?:[A-Za-z]{3,}|\d{1,2})\s*[-/ ,]\
 SKIP_EXPORTERS = {"AMI", "PMA", "CKJ"}
 # These follow the buyer's ordering, not ours: the sequence on their documents is
 # the code number in the folder name ("1.PMA02-..." -> 2), not the folder's
-# leading number.
-OWN_ORDER_EXPORTERS = {"AMI", "PMA"}
+# leading number. ABG (ALFAIZA): its Drive folders restart at 1, its documents
+# and emails keep their own count ("1.1x40-…" holds ABG05, mailed as "ABG05").
+OWN_ORDER_EXPORTERS = {"AMI", "PMA", "ABG"}
 
 
 def _kind(sheet_name: str) -> str | None:

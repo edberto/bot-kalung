@@ -426,6 +426,20 @@ with tempfile.TemporaryDirectory() as tmp:
     check("importing it updates the registry row (no duplicate on the next scan)",
           (row["done"], row["shipment_id"]) == (0, "s22") and ("NIT", 22) in reg.registered_keys())
 
+# ABG keeps its own document count: folder "1.1x40-…" holds ABG05, mailed as "ABG05"
+with tempfile.TemporaryDirectory() as tmp:
+    db = Database(db_path_for(Path(tmp)))
+    db.initialize()
+    db.execute("INSERT INTO shipments (id, exporter_code, sequence_number, status, created_at) "
+               "VALUES ('abg', 'ABG', 1, 'active', '2026-12-09')")
+    f = excel.ShipmentFields()
+    f.workbook, f.doc_numbers = "ABG05-Karachi-VGM,SI,INV,PL.xlsx", {}
+    tracker._store_si_checks(db, "abg", "ABG", f, 1, "1.1x40-karachi-integra196E")
+    check("ABG's document number comes from its workbook (ABG05), not the folder (1)",
+          db.query_one("SELECT doc_seq FROM shipments WHERE id='abg'")["doc_seq"] == 5)
+    from bot_kalung.services import mail_inbox
+    check("...so 'Re: ABG05-1x40' finds it", (mail_inbox.match_shipment(db, "Re: ABG05-1x40")[0] or {})["id"] == "abg")
+
 print()
 if failures:
     print(f"{len(failures)} FAILED: {failures}")
