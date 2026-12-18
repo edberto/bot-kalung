@@ -236,6 +236,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check("mail outside document threads is ignored", mi.process(db, gmail, personal) == []
           and not db.query("SELECT 1 FROM mail_queue WHERE thread_id='t9'"))
 
+# HAI48/49 swapped numbers: the BL thread stayed linked to the GREEN OWL shipment
+with tempfile.TemporaryDirectory() as tmp:
+    db = Database(db_path_for(Path(tmp)))
+    db.initialize()
+    for sid, seq, do in (("owl", 49, "TI2OUT22995"), ("integra", 48, "2342387020")):
+        db.execute("INSERT INTO shipments (id, exporter_code, sequence_number, booking_number, status, "
+                   "created_at) VALUES (?, 'HAI', ?, ?, 'active', '2026-11-17')", (sid, seq, do))
+        ActionItems(db).seed(sid, "HAI", "India")
+    db.execute("INSERT INTO mail_threads (thread_id, shipment_id, kind) VALUES ('tb', 'owl', 'bl')")
+    gmail = FakeGmail({"m9-0": b"%PDF bl"})
+    mi.process(db, gmail, message("m9", "TMEL <bl@tmel.example>", "ongkalung@gmail.com",
+                                  "RE: TMEL/HOPSON : BLW - MAFANG/4 X 20'/INTEGRA V. 197E/2342387020",
+                                  ["2342387020-20261216055524.pdf"], thread="tb"),
+               ask=lambda d, m, b='': {"doc_type": "bl", "stage": "draft", "correction": False})
+    check("the DO in the subject beats a stale thread link: the BL draft goes to HAI48",
+          db.query_one("SELECT shipment_id FROM mail_queue WHERE message_id='m9'")["shipment_id"] == "integra")
+    check("...and the thread is re-linked to HAI48",
+          db.query_one("SELECT shipment_id FROM mail_threads WHERE thread_id='tb'")["shipment_id"] == "integra")
+
 print()
 if failures:
     print(f"{len(failures)} FAILED: {failures}")

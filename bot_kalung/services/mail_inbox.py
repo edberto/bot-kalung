@@ -498,9 +498,12 @@ def process(db, gmail, msg, ask=_ask_classify, in_drive=None, reply_ask=_ask_rep
 
     thread = db.query_one("SELECT shipment_id, kind FROM mail_threads WHERE thread_id=?", (thread_id,))
     shipment_id, kind = (thread["shipment_id"], thread["kind"]) if thread else (None, None)
-    if not shipment_id:
-        s, via = match_shipment(db, subject)
-        shipment_id = s["id"] if s else None
+    # The subject ("HAI48", or the DO) wins over the thread's stored link: two
+    # shipments that swapped numbers (HAI48/49) kept their old threads, and the
+    # INTEGRA BL drafts went on landing on the GREEN OWL shipment.
+    s, via = match_shipment(db, subject)
+    if s:
+        shipment_id = s["id"]
         kind = kind or ("bl" if via == "do" else None)
     kind = kind or next((KIND_BY_ADDRESS[a] for a in _addresses(h.get("from"), h.get("to"), h.get("cc"))
                          if a in KIND_BY_ADDRESS), None)
