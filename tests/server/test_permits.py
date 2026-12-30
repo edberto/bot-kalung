@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
     parsed, asked = [], []
     read = lambda data: parsed.append(data) or (files[data] if data.startswith(b"pdf") else None)
     ask = lambda data, image: asked.append(data) or files[data]
-    sync = lambda: permits.sync_folder(db, shipment(), folder, read=read, ask=ask)
+    sync = lambda: permits.sync_folder(db, shipment(), folder, "Tasha Folder", read=read, ask=ask)
 
     doc_checks.new_scan()
     lines = sync()
@@ -108,9 +108,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (folder / "foto.jpg").write_bytes(b"png:photo")
     lines = sync()
     check("images go to Claude", sorted(asked) == [b"png:green", b"png:photo"])
-    check("second consignee gets its own row, shipper = exporter code when unnamed",
+    check("second consignee gets its own row, shipper = exporter folder when unnamed",
           db.query_one("SELECT shipper FROM import_permits WHERE consignee='GREENCOIL INDUSTRIES INC'")
-          ["shipper"] == "TTJ" and len(db.query("SELECT 1 FROM import_permits")) == 2 and len(lines) == 1)
+          ["shipper"] == "TASHA FOLDER" and len(db.query("SELECT 1 FROM import_permits")) == 2 and len(lines) == 1)
     check("shipment shows the soonest-ending consignee",
           (shipment()["permit_until"], shipment()["permit_consignee"]) == ("2027-06-05", "SHAHEEN ENTERPRISES"))
     check("the non-permit image is read once", sync() == [] and len(asked) == 2)
@@ -122,5 +122,39 @@ with tempfile.TemporaryDirectory() as tmp:
     check("older file leaves the row", permits.sync_folder(db, shipment(), old, read=read, ask=ask) == []
           and db.query_one("SELECT valid_until FROM import_permits WHERE consignee='SHAHEEN ENTERPRISES'")
           ["valid_until"] == "2027-06-05")
+
+# ---- a permit file replaced in the folder -----------------------------------
+with tempfile.TemporaryDirectory() as tmp:
+    db = Database(db_path_for(Path(tmp)))
+    db.initialize()
+    folder = Path(tmp) / "1.CKJ1"
+    folder.mkdir()
+    db.execute("INSERT INTO shipments (id, exporter_code, sequence_number, status, created_at) "
+               "VALUES ('c1', 'CKJ', 1, 'active', '2026-12-01')")
+    shipment = lambda: db.query_one("SELECT * FROM shipments WHERE id='c1'")
+    says = {"is_permit": True, "consignee": "PHIL CO", "shipper": None,
+            "valid_from": "2026-01-01", "valid_until": "2027-01-10"}
+    ask = lambda data, image: dict(says)
+    img = folder / "PHIL 2027.png"
+    img.write_bytes(b"v1")
+    doc_checks.new_scan()
+    permits.sync_folder(db, shipment(), folder, "CKJ", ask=ask)
+    check("image permit, shipper from the exporter folder",
+          tuple(db.query_one("SELECT shipper, valid_until FROM import_permits")) == ("CKJ", "2027-01-10"))
+    # overwritten in place (same file, new content): its modified time changes -> read again
+    import os, time
+    says.update(valid_from="2027-01-01", valid_until="2028-01-10")
+    img.write_bytes(b"v2")
+    os.utime(img, (time.time() + 5, time.time() + 5))
+    permits.sync_folder(db, shipment(), folder, "CKJ", ask=ask)
+    check("overwritten permit is re-read: row and label follow",
+          db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2028-01-10"
+          and shipment()["permit_until"] == "2028-01-10")
+    # deleted and replaced by a new file: the label follows what's in the folder now
+    img.unlink()
+    (folder / "PHIL 2028.png").write_bytes(b"v3")
+    says.update(valid_until="2028-02-01")
+    permits.sync_folder(db, shipment(), folder, "CKJ", ask=ask)
+    check("replacement file is read", shipment()["permit_until"] == "2028-02-01")
 
 sys.exit(1 if failures else 0)

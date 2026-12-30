@@ -6,7 +6,7 @@
   BOC importer registration), which Claude classifies and reads. Per consignee
   the newest one counts. The soonest-ending one goes on the shipment (the PWA's
   "Izin impor habis" label), and import_permits gets each shipper -> consignee
-  pair (the exporter the permit names, else the exporter code), renewed when a
+  pair (the exporter the permit names, else the exporter's folder name), renewed when a
   file shows a later end date.
 * Once a day at 09:00 WIB, one notification (in-app + ntfy) for each permit
   whose valid_until is a month away or less, once per valid_until.
@@ -100,9 +100,11 @@ def _name(s: str) -> str:
     return " ".join(re.sub(r"[.,]", " ", s or "").upper().split())
 
 
-def sync_folder(db, shipment, folder, fetch=None, read=parse, ask=ask) -> list[str]:
+def sync_folder(db, shipment, folder, exporter=None, fetch=None, read=parse,
+                ask=ask) -> list[str]:
     """Read the folder's permits, store the soonest-ending one on the shipment,
-    and add/renew import_permits rows. Returns report lines for changed rows."""
+    and add/renew import_permits rows. `exporter`: the exporter's top Drive folder
+    name, the shipper when a permit names none. Returns report lines for changed rows."""
     fetch = fetch or doc_status._fetcher(folder)
     newest: dict[tuple, dict] = {}          # (shipper, consignee) -> its latest permit here
     for f in doc_status.list_files(folder):
@@ -122,8 +124,9 @@ def sync_folder(db, shipment, folder, fetch=None, read=parse, ask=ask) -> list[s
         # reads cached before is_permit existed were NAFSA parses: permits
         if data and data.get("is_permit", True) and consignee \
                 and _DATE.match(data.get("valid_until") or ""):
-            # the exporter it names, else this folder's exporter (CKJ's BOC certificate names none)
-            pair = (_name(data.get("shipper")) or shipment["exporter_code"], consignee)
+            # the exporter it names, else the exporter's folder (CKJ's BOC certificate names none)
+            pair = (_name(data.get("shipper")) or _name(exporter) or shipment["exporter_code"],
+                    consignee)
             if data["valid_until"] > newest.get(pair, {}).get("valid_until", ""):
                 newest[pair] = data
     if not newest:
