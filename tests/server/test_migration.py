@@ -96,7 +96,7 @@ check("all eighteen tables parsed from SCHEMA",
                         "audit_log", "monitored_vessels", "scanned_shipments",
                         "action_items", "containers", "vessel_schedules", "doc_reads", "ai_reads",
                         "mail_seen", "mail_threads", "mail_queue", "import_permits"})
-check("shipments columns parsed", len(expected["shipments"]) == 27)
+check("shipments columns parsed", len(expected["shipments"]) == 28)
 check("shipping_company is expected", "shipping_company" in expected["shipments"])
 check("table constraints are not read as columns",
       "UNIQUE" not in expected["workflow_steps"]

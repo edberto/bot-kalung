@@ -55,51 +55,70 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # ---- the scan reads permit files into the table and onto the shipment --------
 from bot_kalung.services import doc_checks
-from bot_kalung.services.permits import _PERMIT_FILE
+from bot_kalung.services.permits import _PERMIT_PDF
 
-check("permit file names", all(_PERMIT_FILE.search(n) for n in
-      ["PERMIT-NIT 2027.pdf", "IP-ABC.pdf", "Scan IP.pdf", "permit.pdf"])
-      and not any(_PERMIT_FILE.search(n) for n in ["SHIPPING.pdf", "PERMIT-x.xlsx", "ZIP.pdf"]))
+check("permit PDF names", all(_PERMIT_PDF.search(n) for n in
+      ["PERMIT-NIT 2027.pdf", "IP-KHI-14AB68_2026.pdf", "Scan IP.pdf"])
+      and not any(_PERMIT_PDF.search(n) for n in ["SHIPPING.pdf", "PERMIT-x.xlsx", "ZIP.pdf"]))
 
 with tempfile.TemporaryDirectory() as tmp:
     db = Database(db_path_for(Path(tmp)))
     db.initialize()
-    folder = Path(tmp) / "12.NIT12"
+    folder = Path(tmp) / "12.TTJ12"
     folder.mkdir()
-    (folder / "PERMIT-ABC.pdf").write_bytes(b"pdf")
-    (folder / "SI NIT12.pdf").write_bytes(b"pdf")
+    (folder / "IP-KHI-1.pdf").write_bytes(b"pdf:shaheen-old")
+    (folder / "SI TTJ12.pdf").write_bytes(b"pdf:si")              # not read
     db.execute("INSERT INTO shipments (id, exporter_code, sequence_number, status, created_at) "
-               "VALUES ('s1', 'NIT', 12, 'active', '2026-12-01')")
+               "VALUES ('s1', 'TTJ', 12, 'active', '2026-12-01')")
     shipment = lambda: db.query_one("SELECT * FROM shipments WHERE id='s1'")
-    reply = {"shipper": "PT. Nusa Indah", "consignee": "ABC Trading Co.",
-             "valid_from": "2026-03-01", "valid_until": "2027-01-20"}
-    asked = []
-    ask = lambda pdf: asked.append(pdf) or dict(reply)
+    files = {   # what each file says
+        b"pdf:shaheen-old": {"is_permit": True, "consignee": "Shaheen enterprises",
+                             "valid_from": "2026-01-06", "valid_until": "2027-01-06"},
+        b"pdf:shaheen-new": {"is_permit": True, "consignee": "Shaheen Enterprises.",
+                             "valid_from": "2026-12-05", "valid_until": "2027-06-05"},
+        b"png:green": {"is_permit": True, "consignee": "GREENCOIL INDUSTRIES INC",
+                       "valid_from": "2026-12-29", "valid_until": "2027-12-29"},
+        b"png:photo": {"is_permit": False, "consignee": None, "valid_from": None, "valid_until": None},
+    }
+    parsed, asked = [], []
+    read = lambda data: parsed.append(data) or (files[data] if data.startswith(b"pdf") else None)
+    ask = lambda data, image: asked.append(data) or files[data]
+    sync = lambda: permits.sync_folder(db, shipment(), folder, read=read, ask=ask)
 
     doc_checks.new_scan()
-    lines = permits.sync_folder(db, shipment(), folder, read=ask)
-    check("only the permit file is read", len(asked) == 1)
-    check("end date on the shipment", shipment()["permit_until"] == "2027-01-20")
+    lines = sync()
+    check("only the permit PDF is read, as text", parsed == [b"pdf:shaheen-old"] and asked == [])
+    check("its end date and consignee on the shipment",
+          (shipment()["permit_until"], shipment()["permit_consignee"]) == ("2027-01-06", "SHAHEEN ENTERPRISES"))
     row = db.query_one("SELECT * FROM import_permits")
-    check("row added, names tidied", row and (row["shipper"], row["consignee"], row["valid_until"])
-          == ("PT NUSA INDAH", "ABC TRADING CO", "2027-01-20") and len(lines) == 1)
-    check("cached: no second read, no report", permits.sync_folder(db, shipment(), folder, read=ask)
-          == [] and len(asked) == 1)
+    check("row added under the exporter code", row and (row["shipper"], row["consignee"], row["valid_until"])
+          == ("TTJ", "SHAHEEN ENTERPRISES", "2027-01-06") and len(lines) == 1)
+    check("cached: no second read, no report", sync() == [] and len(parsed) == 1)
 
-    # an older permit in another folder doesn't roll the row back
-    old = Path(tmp) / "3.NIT3"
-    old.mkdir()
-    (old / "IP-ABC.pdf").write_bytes(b"old")
-    reply.update(valid_from="2025-03-01", valid_until="2026-02-20")
-    check("older file leaves the row", permits.sync_folder(db, shipment(), old, read=ask) == []
-          and db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2027-01-20")
-
-    # a renewed permit file replaces it
-    (folder / "PERMIT-ABC 2027.pdf").write_bytes(b"new")
-    reply.update(valid_from="2027-01-01", valid_until="2028-01-01")
-    lines = permits.sync_folder(db, shipment(), folder, read=ask)
+    # the renewal lands next to the old one: the newest per consignee counts
+    (folder / "IP-KHI-2.pdf").write_bytes(b"pdf:shaheen-new")
+    lines = sync()
     check("renewal updates row and shipment", len(lines) == 1
-          and db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2028-01-01"
-          and shipment()["permit_until"] == "2028-01-01")
+          and db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2027-06-05"
+          and shipment()["permit_until"] == "2027-06-05")
+
+    # CKJ-style: an image permit for a second consignee, and a photo that isn't one
+    (folder / "Green 2027.png").write_bytes(b"png:green")
+    (folder / "foto.jpg").write_bytes(b"png:photo")
+    lines = sync()
+    check("images go to Claude", sorted(asked) == [b"png:green", b"png:photo"])
+    check("second consignee gets its own row", len(db.query("SELECT 1 FROM import_permits")) == 2
+          and len(lines) == 1)
+    check("shipment shows the soonest-ending consignee",
+          (shipment()["permit_until"], shipment()["permit_consignee"]) == ("2027-06-05", "SHAHEEN ENTERPRISES"))
+    check("the non-permit image is read once", sync() == [] and len(asked) == 2)
+
+    # an older copied permit in another folder doesn't roll the row back
+    old = Path(tmp) / "3.TTJ3"
+    old.mkdir()
+    (old / "IP-KHI-1.pdf").write_bytes(b"pdf:shaheen-old")
+    check("older file leaves the row", permits.sync_folder(db, shipment(), old, read=read, ask=ask) == []
+          and db.query_one("SELECT valid_until FROM import_permits WHERE consignee='SHAHEEN ENTERPRISES'")
+          ["valid_until"] == "2027-06-05")
 
 sys.exit(1 if failures else 0)

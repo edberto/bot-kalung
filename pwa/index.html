@@ -559,7 +559,7 @@ function showApp(){ $("splash").classList.add("hidden"); $("login").classList.ad
 async function getActive(){
   if(state.active) return state.active;
   const { data, error } = await sb.from("shipments")
-    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,permit_until,action_items(code,status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
+    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,permit_until,permit_consignee,action_items(code,status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
     .eq("status","active");
   if(error) throw error;
   state.active = data||[]; return state.active;
@@ -688,8 +688,8 @@ function needsRevision(it){ if(it.status!=="draft_received") return false; try {
 function docAlerts(s){
   const it=s.action_items||[];
   const need=it.filter(needsRevision).map(i=>i.title), late=it.filter(revisionLate).map(i=>i.title);
-  const pl=s.permit_until?daysBetween(s.permit_until,localYMD()):null;   // its PERMIT file's end date (scan)
-  return [pl!==null&&pl<=31?`<div class="kalert">📄 Izin impor ${pl<0?"sudah habis":"habis"} ${fmtDate(s.permit_until)}${pl<0?"":` (${pl} hari lagi)`}</div>`:"",
+  const pl=s.permit_until?daysBetween(s.permit_until,localYMD()):null;   // the soonest-ending permit in its folder (scan)
+  return [pl!==null&&pl<=31?`<div class="kalert">📄 Izin impor${s.permit_consignee?" "+esc(s.permit_consignee):""} ${pl<0?"sudah habis":"habis"} ${fmtDate(s.permit_until)}${pl<0?"":` (${pl} hari lagi)`}</div>`:"",
           need.length?`<div class="kalert">🔴 Perlu revisi: ${esc(need.join(", "))}</div>`:"",
           late.length?`<div class="kalert">⏰ Revisi &gt; ${REVISION_HOURS} jam: ${esc(late.join(", "))}</div>`:""].join("");
 }

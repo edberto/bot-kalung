@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS shipments (
     autosave_paused       INTEGER,  -- 1: email attachments for it wait in Kotak Masuk instead of being saved
     autocomplete_off      INTEGER,  -- 1: re-opened by hand - the scan no longer marks it done by itself
     series_year           INTEGER,  -- the year folder it came from (2027 numbers restart at 1), blank = 2026
-    permit_until          TEXT      -- end date of the PERMIT/IP file in its folder (scan)
+    permit_until          TEXT,     -- the soonest-ending permit in its folder (scan)
+    permit_consignee      TEXT      -- whose permit that is
 );
 
 CREATE TABLE IF NOT EXISTS workflow_steps (
