@@ -426,6 +426,39 @@ with tempfile.TemporaryDirectory() as tmp:
     check("importing it updates the registry row (no duplicate on the next scan)",
           (row["done"], row["shipment_id"]) == (0, "s22") and ("NIT", 22) in reg.registered_keys())
 
+# ---- next year's folders: CKJ 2026 ran 23-32, CKJ 2027 restarts at 1 ----------
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp) / "Drive"
+    make_shipment(root / "CKJ" / "2026", "1.old", "CKJ01")        # 2026 CKJ1: completed
+    c26 = make_shipment(root / "CKJ" / "2026", "2.live", "CKJ02")  # 2026 CKJ2: still active
+    c27a = make_shipment(root / "CKJ" / "2027", "1.new", "CKJ01")
+    make_shipment(root / "CKJ" / "2027", "2.new", "CKJ02")
+    make_shipment(root / "AMJ" / "2025", "1.ancient", "AMJ01")     # AMJ has no 2027 folder yet
+    make_shipment(root / "AMJ" / "2026", "1.k", "AMJ01")
+    db = Database(db_path_for(root))
+    db.initialize()
+    tracker.run_scan(db, root, year=2026, read_fields=fake_fields)
+    db.execute("UPDATE shipments SET status='completed' WHERE exporter_code='CKJ' AND sequence_number=1")
+    two = tracker.run_scan(db, root, year=[2026, 2027], read_fields=fake_fields)
+    rows = db.query("SELECT exporter_code, sequence_number, series_year, status, folder_path "
+                    "FROM shipments ORDER BY exporter_code, sequence_number, series_year")
+    ckj1_27 = [r for r in rows if (r["exporter_code"], r["sequence_number"], r["series_year"]) == ("CKJ", 1, 2027)]
+    check("2027's CKJ1 is imported although 2026's CKJ1 (completed) had the number",
+          len(ckj1_27) == 1 and ckj1_27[0]["folder_path"] == str(c27a))
+    check("2027's CKJ2 waits while 2026's CKJ2 is still active",
+          not any(r["series_year"] == 2027 and r["sequence_number"] == 2 for r in rows))
+    check("...and the active 2026 CKJ2 keeps its own folder",
+          db.query_one("SELECT folder_path FROM shipments WHERE exporter_code='CKJ' AND sequence_number=2"
+                       " AND status='active'")["folder_path"] == str(c26))
+    from bot_kalung.services import drive as _drive
+    check("an exporter with no 2027 folder: its 2025/2026 folders are not scanned as 2027",
+          [x.label for x in _drive.discover_series(root, 2027)] == ["CKJ / 2027"])
+    db.execute("UPDATE shipments SET status='completed' WHERE exporter_code='CKJ' AND sequence_number=2")
+    tracker.run_scan(db, root, year=[2026, 2027], read_fields=fake_fields)
+    check("once 2026's CKJ2 is completed, 2027's CKJ2 comes in",
+          db.query_one("SELECT 1 FROM shipments WHERE exporter_code='CKJ' AND sequence_number=2 "
+                       "AND series_year=2027") is not None)
+
 # ABG keeps its own document count: folder "1.1x40-…" holds ABG05, mailed as "ABG05"
 with tempfile.TemporaryDirectory() as tmp:
     db = Database(db_path_for(Path(tmp)))

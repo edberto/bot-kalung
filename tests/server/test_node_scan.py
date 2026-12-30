@@ -125,7 +125,7 @@ batal_root = FakeNode("", children=[FakeNode("GALLANA", children=[FakeNode("2026
 ])])])
 bplan = scanner.scan(batal_root, 2026, set(), None)
 check("a 'Batal' folder is skipped; the real folder takes its number",
-      bplan.by_key[("GGN", 1)].folder.name == "1.GGN-1x40-Taji via karachi"
+      bplan.by_key[("GGN", 1, 2026)].folder.name == "1.GGN-1x40-Taji via karachi"
       and sorted(c.label for c in bplan.to_import) == ["GGN1", "GGN2"])
 check("'batal' must be a whole word (not inside another name)",
       drive._CANCELLED_RE.search("1.Batalyon-x") is None

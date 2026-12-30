@@ -286,6 +286,9 @@ def _series_under(top, token: str) -> list[SeriesDir]:
     return found
 
 
+_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+
+
 def discover_series(drive_root, year: int, settings=None) -> list[SeriesDir]:
     """Every current-year shipment-series directory under the Drive root.
 
@@ -327,6 +330,9 @@ def discover_series(drive_root, year: int, settings=None) -> list[SeriesDir]:
             for item in found:
                 add(item)
             continue
+        if any(sub.is_dir() and _YEAR_RE.search(sub.name) for sub in _safe_iterdir(top)):
+            continue      # a year-layout exporter with no folder for this year yet —
+                          # not a wrapper, or its 2025/2026 folders would scan as current
         # Grouping wrapper: no series of its own — scan its immediate subfolders
         # as exporter series (one level only; excluded names still skipped).
         for sub in _safe_iterdir(top):

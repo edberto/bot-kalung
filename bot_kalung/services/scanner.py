@@ -54,6 +54,7 @@ class Candidate:
     sequence: int
     folder: Path
     series_label: str
+    year: int = 0            # the series year it was found under (2026, 2027, …)
 
     @property
     def label(self) -> str:
@@ -65,9 +66,9 @@ class ScanResult:
     to_import: list[Candidate] = field(default_factory=list)   # new, not done
     done: list[Candidate] = field(default_factory=list)        # complete (skip)
     report: list[str] = field(default_factory=list)            # discovery notes
-    # Every discovered folder keyed by (code, seq) — lets the tracker re-point a
-    # shipment whose folder was renumbered on Drive after import.
-    by_key: dict[tuple[str, int], Candidate] = field(default_factory=dict)
+    # Every discovered folder keyed by (code, seq, year) — lets the tracker
+    # re-point a shipment whose folder was renumbered on Drive after import.
+    by_key: dict[tuple[str, int, int], Candidate] = field(default_factory=dict)
 
 
 # -- done-detection (Bill of Lading scan) --------------------------------
@@ -123,21 +124,35 @@ def contiguous_run(present: set[int]) -> set[int]:
 
 # -- the scan ------------------------------------------------------------
 
-def scan(drive_root, year: int, registered: set[tuple[str, int]],
+def scan(drive_root, year, registered: set[tuple[str, int]],
          settings=None, orphans: dict | None = None) -> ScanResult:
     """Plan a scan of the Drive: which folders to import, which are done.
 
-    `registered` is the set of `(code, seq)` the tracker already knows; those are
-    skipped so a scan only adds newly-eligible folders. `orphans` maps a key
-    whose shipment is gone to the folder it was recorded for: it blocks only that
-    folder, not a different one renumbered into the slot (AMJ37/38).
+    `year` is one year or several (this year and next): each year's folders
+    are their own run. `registered` is the set of `(code, seq)` the tracker
+    already knows; those are skipped so a scan only adds newly-eligible folders.
+    `orphans` maps a key not held by an active shipment (deleted, completed, or
+    a folder judged done) to the folder it was recorded for: it blocks only that
+    folder, not a different one renumbered into the slot (AMJ37/38) or next
+    year's folder with the same number.
     """
     orphans = orphans or {}
     result = ScanResult()
+    years = [year] if isinstance(year, int) else list(year)
 
-    # Identify every numbered folder that has a main workbook, grouped by code.
-    by_code: dict[str, dict[int, Candidate]] = {}
-    for series in drive.discover_series(drive_root, year, settings):
+    # Identify every numbered folder that has a main workbook, grouped by code
+    # within its year: each year's folders restart their own numbering (CKJ
+    # 2026 ran 23-32, CKJ 2027 starts at 1). A flat exporter root is listed for
+    # every year; it counts once, under the first.
+    by_code: dict[tuple[str, int], dict[int, Candidate]] = {}
+    found, seen = [], set()
+    for y in years:
+        for series in drive.discover_series(drive_root, y, settings):
+            key = getattr(series.path, "id", None) or str(series.path)
+            if key not in seen:
+                seen.add(key)
+                found.append((series, y if str(y) in series.path.name else years[0]))
+    for series, series_year in found:
         identified = skipped = 0
         for folder in drive.numbered_folders(series.path):
             identity = drive.shipment_identity(folder)
@@ -145,22 +160,22 @@ def scan(drive_root, year: int, registered: set[tuple[str, int]],
                 skipped += 1
                 continue
             code, seq = identity
-            slot = by_code.setdefault(code, {})
+            slot = by_code.setdefault((code, series_year), {})
             if seq not in slot:       # first folder wins on a duplicate sequence
-                slot[seq] = Candidate(code, seq, folder, series.label)
+                slot[seq] = Candidate(code, seq, folder, series.label, series_year)
                 identified += 1
         note = f"{series.label}: {identified} teridentifikasi"
         if skipped:
             note += f", {skipped} tanpa workbook dilewati"
         result.report.append(note)
 
-    result.by_key = {(code, seq): cand
-                     for code, slot in by_code.items()
+    result.by_key = {(code, seq, y): cand
+                     for (code, y), slot in by_code.items()
                      for seq, cand in slot.items()}
 
     # Per code, only the largest contiguous run of sequences is eligible;
     # within it, split already-complete folders from ones to import.
-    for code, slot in sorted(by_code.items()):
+    for (code, _y), slot in sorted(by_code.items()):
         for seq in sorted(contiguous_run(set(slot))):
             candidate = slot[seq]
             ref = getattr(candidate.folder, "ref", None) or str(candidate.folder)

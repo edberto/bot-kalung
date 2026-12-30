@@ -66,6 +66,7 @@ def _recode_from_folder(shipments: Shipments, by_key: dict, result) -> None:
         key = by_ref.get(row["folder_path"] or "")
         if not key or key[1] != row["sequence_number"] or key[0] == row["exporter_code"]:
             continue
+        key = key[:2]
         if db.query_one("SELECT 1 FROM shipments WHERE exporter_code=? AND sequence_number=?", key):
             continue
         reg = db.query_one("SELECT shipment_id FROM scanned_shipments WHERE exporter_code=? "
@@ -79,6 +80,15 @@ def _recode_from_folder(shipments: Shipments, by_key: dict, result) -> None:
                    "AND sequence_number=?", (key[0], row["exporter_code"], row["sequence_number"]))
         db.execute("UPDATE shipments SET exporter_code=? WHERE id=?", (key[0], row["id"]))
         result.report.append(f"{old}: kode diganti → {key[0]}{key[1]} (nama workbook berubah)")
+
+
+BASE_YEAR = 2026
+
+
+def _key(row) -> tuple[str, int, int]:
+    """A shipment's (code, seq, series year) — the scan's by_key key. Shipments
+    imported before series years were kept all came from 2026 folders."""
+    return row["exporter_code"], row["sequence_number"], row["series_year"] or BASE_YEAR
 
 
 def _folder_ref(folder) -> str:
@@ -108,11 +118,18 @@ class ScannedRegistry:
         return {(r["exporter_code"], r["sequence_number"]) for r in rows}
 
     def orphans(self) -> dict[tuple[str, int], str]:
-        """Not-done entries whose shipment was deleted -> the folder they were for."""
-        return {(r["exporter_code"], r["sequence_number"]): r["folder_path"] or ""
+        """Entries no active shipment holds -> the folder they were for: a deleted
+        shipment, a completed one, or a folder judged done. Each blocks only its
+        own folder, so next year's folder with the same number (CKJ1 of 2027
+        after CKJ1 of 2026) is read; an active shipment's number still waits."""
+        # the shipment's own folder when it has one: a renumbered folder was
+        # re-pointed on the shipment, not on this entry (AMJ36, NIT25)
+        return {(r["exporter_code"], r["sequence_number"]): r["folder"] or ""
                 for r in self.db.query(
-                    "SELECT exporter_code, sequence_number, folder_path FROM scanned_shipments "
-                    "WHERE shipment_id IS NULL AND done=0")}
+                    "SELECT r.exporter_code, r.sequence_number, "
+                    "COALESCE(s.folder_path, r.folder_path) AS folder "
+                    "FROM scanned_shipments r LEFT JOIN shipments s ON s.id=r.shipment_id "
+                    "WHERE s.id IS NULL OR s.status<>'active'")}
 
     def record(self, code: str, sequence: int, folder_path: str | None,
                *, done: bool, shipment_id: str | None = None) -> None:
@@ -185,7 +202,7 @@ def _detect_vessel_voyage_changes(shipments: Shipments, vessels: MonitoredVessel
         # Prefer the folder that CURRENTLY carries this (code, seq): if it was
         # renumbered on Drive after import, re-point the shipment so its number
         # follows the folder. Otherwise fall back to the stored folder_path.
-        current = by_key.get((row["exporter_code"], row["sequence_number"]))
+        current = by_key.get(_key(row))
         if current is not None:
             folder = current.folder
             current_ref = _folder_ref(folder)
@@ -388,7 +405,7 @@ def _sync_doc_statuses(shipments: Shipments, action_items: ActionItems, by_key: 
     (doc_status). Reuses the scan's own folder node when it is the shipment's
     current folder; one shipment failing never stops the scan."""
     for row in shipments.active():
-        cand = by_key.get((row["exporter_code"], row["sequence_number"]))
+        cand = by_key.get(_key(row))
         if cand is not None and _folder_ref(cand.folder) == row["folder_path"]:
             folder = cand.folder
         elif row["folder_path"]:
@@ -449,8 +466,7 @@ def _dedupe_shared_folders(shipments: Shipments, by_key: dict,
         current = ident_by_ref.get(folder_ref)
         if current is None:
             continue                       # folder not discovered now — don't guess
-        keep = next((r for r in rows
-                     if (r["exporter_code"], r["sequence_number"]) == current), None)
+        keep = next((r for r in rows if _key(r) == current), None)
         if keep is None:
             continue                       # none matches the live identity — ambiguous
         for row in rows:
@@ -462,7 +478,7 @@ def _dedupe_shared_folders(shipments: Shipments, by_key: dict,
                 f"dihapus (folder kini {keep['exporter_code']}{keep['sequence_number']})")
 
 
-def run_scan(db: Database, drive_root, *, year: int | None = None, settings=None,
+def run_scan(db: Database, drive_root, *, year: int | list[int] | None = None, settings=None,
              read_fields=workbook.read_shipment_fields,
              reread_fields=workbook.read_shipment_fields,
              mtime_cache: dict | None = None,
@@ -476,7 +492,11 @@ def run_scan(db: Database, drive_root, *, year: int | None = None, settings=None
     preferred. Never raises for a single bad shipment — its problem lands in
     `warnings` and the scan continues.
     """
-    year = year or date.today().year
+    # This year's folders and next year's: an exporter opens its 2027 folder in
+    # December. From January the old year's actives are still re-read through
+    # their stored folder.
+    years = ([year] if isinstance(year, int) else list(year)) if year \
+        else [date.today().year, date.today().year + 1]
     doc_checks.new_scan()
     registry = ScannedRegistry(db)
     shipments = Shipments(db)
@@ -486,7 +506,7 @@ def run_scan(db: Database, drive_root, *, year: int | None = None, settings=None
     quarantine = (settings.get("quarantine_countries") if settings else None) \
         or DEFAULT_QUARANTINE_COUNTRIES
 
-    plan = scanner.scan(drive_root, year, registry.registered_keys(), settings,
+    plan = scanner.scan(drive_root, years, registry.registered_keys(), settings,
                         registry.orphans())
     result = ScanApplyResult(report=plan.report)
     _recode_from_folder(shipments, plan.by_key, result)
@@ -495,13 +515,23 @@ def run_scan(db: Database, drive_root, *, year: int | None = None, settings=None
     # drifted (a folder rename, a DB reset), a folder we re-discover may already
     # have a shipment — re-register it so the next scan skips it, but NEVER create
     # a duplicate and never modify the existing shipment row.
-    known_keys = shipments.all_keys()
+    # Only an active shipment holds its number: a completed one (last year's
+    # CKJ1) doesn't stop this year's CKJ1 folder.
+    active_years = {(r["exporter_code"], r["sequence_number"]): r["series_year"] or BASE_YEAR
+                    for r in shipments.active()}
+    known_folders = {r["folder_path"] for r in db.query(
+        "SELECT folder_path FROM shipments WHERE folder_path IS NOT NULL")}
     imported_ids: set[str] = set()   # skip re-reading what we just imported
 
     for candidate in plan.to_import:
-        if (candidate.code, candidate.sequence) in known_keys:
-            registry.record(candidate.code, candidate.sequence,
-                            _folder_ref(candidate.folder), done=False, shipment_id=None)
+        ref = _folder_ref(candidate.folder)
+        held = active_years.get((candidate.code, candidate.sequence))
+        if held is not None and held != candidate.year:
+            result.report.append(f"{candidate.label} ({candidate.year}): nomornya masih dipakai "
+                                 f"{candidate.label} ({held}) yang aktif, menunggu sampai selesai")
+            continue
+        if held is not None or ref in known_folders:     # the same shipment (registry drift)
+            registry.record(candidate.code, candidate.sequence, ref, done=False, shipment_id=None)
             result.report.append(f"{candidate.label}: sudah ada, dilewati")
             continue
 
@@ -525,6 +555,7 @@ def run_scan(db: Database, drive_root, *, year: int | None = None, settings=None
         shipment_id = shipments.create({
             "exporter_code": candidate.code,
             "sequence_number": candidate.sequence,
+            "series_year": candidate.year,
             "folder_path": _folder_ref(candidate.folder),
             "destination_port": fields.destination_port,
             "destination_country": fields.destination_country,

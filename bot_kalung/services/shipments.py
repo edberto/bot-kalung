@@ -232,8 +232,8 @@ class Shipments:
             "voyage, etd_belawan, etd_source, destination_port, "
             "destination_country, container_quantity, container_size_short, "
             "empty_pickup_location, quarantine_required, folder_path, "
-            "do_pdf_filename, shipping_company, status, created_at"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?)",
+            "do_pdf_filename, shipping_company, series_year, status, created_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?)",
             (
                 shipment_id,
                 values["exporter_code"],
@@ -252,6 +252,7 @@ class Shipments:
                 values.get("folder_path"),
                 values.get("do_pdf_filename"),
                 values.get("shipping_company"),
+                values.get("series_year"),
                 datetime.now().isoformat(timespec="seconds"),
             ),
         )
