@@ -278,6 +278,18 @@ CREATE TABLE IF NOT EXISTS mail_queue (
     saved_ref     TEXT
 );
 
+-- Import permit per shipper/consignee pair, entered in the Supabase table editor.
+-- Dates are YYYY-MM-DD. reminded_for = the valid_until already reminded about,
+-- so a renewed permit (new valid_until) gets its own reminder.
+CREATE TABLE IF NOT EXISTS import_permits (
+    shipper      TEXT NOT NULL,
+    consignee    TEXT NOT NULL,
+    valid_from   TEXT,
+    valid_until  TEXT NOT NULL,
+    reminded_for TEXT,
+    PRIMARY KEY (shipper, consignee)
+);
+
 CREATE TABLE IF NOT EXISTS vessel_schedules (
     vessel_name  TEXT NOT NULL,
     voyage       TEXT NOT NULL,

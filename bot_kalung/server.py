@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .core.pg import PostgresDatabase
 from .core.settings import Settings
-from .services import bnct, doc_checks, drive_api, mail_inbox, ntfy, sailing_schedule, tracker
+from .services import bnct, doc_checks, drive_api, mail_inbox, ntfy, permits, sailing_schedule, tracker
 from .services.action_items import ActionItems
 from .services.bnct_monitor import BnctMonitor, build_reading
 from .services.containers import Containers
@@ -261,7 +261,7 @@ def _push_new_notifications(db, seen_ids: set) -> None:
     pushed = 0
     for row in db.query(
             "SELECT id, kind, title, body FROM notifications ORDER BY created_at"):
-        if row["id"] in seen_ids or row["kind"] in ("file", "done"):   # pushed when created
+        if row["id"] in seen_ids or row["kind"] in ("file", "done", "permit"):   # pushed when created
             continue
         if ntfy.publish(settings, row["title"], row["body"] or "", kind=row["kind"]):
             pushed += 1
@@ -382,6 +382,7 @@ def main() -> None:
         if now - last_poll >= poll_interval:
             _safe(lambda: _poll_once(db, bnct_client), "poll")
             last_poll = time.monotonic()
+        _safe(lambda: permits.maybe_send(db, settings), "permits")
         try:
             scan_req = settings.get("scan_requested_at") or ""    # on-demand from the PWA
         except Exception:      # noqa: BLE001

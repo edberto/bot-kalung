@@ -82,7 +82,7 @@ creates = statements(SCHEMA) + statements(INDEXES)
 check("Postgres gets every CREATE whole: no comment's ';' splits a statement "
       "(the worker crashed at startup on '-- set by …; the worker …')",
       all(s.upper().startswith("CREATE") and s.count("(") == s.count(")") for s in creates)
-      and sum(s.upper().startswith("CREATE TABLE") for s in creates) == 17)
+      and sum(s.upper().startswith("CREATE TABLE") for s in creates) == 18)
 decls = [(t, c, d) for t, cols in _expected_columns().items() for c, d in cols.items()]
 check("column declarations carry no comment or comma (ALTER TABLE ADD COLUMN "
       "'TEXT,' crashed the worker)",
@@ -90,12 +90,12 @@ check("column declarations carry no comment or comma (ALTER TABLE ADD COLUMN "
       and ("action_items", "alerted_at", "TEXT") in decls)
 check("columns named like a constraint keyword are still columns (checks, check_requested_at)",
       {"checks", "check_requested_at"} <= set(_expected_columns()["action_items"]))
-check("all seventeen tables parsed from SCHEMA",
+check("all eighteen tables parsed from SCHEMA",
       set(expected) == {"shipments", "workflow_steps", "settings",
                         "message_templates", "bnct_checks", "notifications",
                         "audit_log", "monitored_vessels", "scanned_shipments",
                         "action_items", "containers", "vessel_schedules", "doc_reads", "ai_reads",
-                        "mail_seen", "mail_threads", "mail_queue"})
+                        "mail_seen", "mail_threads", "mail_queue", "import_permits"})
 check("shipments columns parsed", len(expected["shipments"]) == 26)
 check("shipping_company is expected", "shipping_company" in expected["shipments"])
 check("table constraints are not read as columns",
