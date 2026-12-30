@@ -12,10 +12,10 @@ from __future__ import annotations
 from ..core.constants import NTFY_DEFAULT_SERVER, NTFY_TOPIC
 
 # ntfy Priority header per notification kind (5 = max urgency, for the LOLO alert).
-_PRIORITY = {"schedule": "3", "alongside": "4", "departing": "5", "revision": "4", "file": "3", "done": "3", "permit": "4"}
+_PRIORITY = {"schedule": "3", "alongside": "4", "departing": "5", "revision": "4", "file": "3", "done": "3", "permit": "4", "digest": "4"}
 _TAGS = {"schedule": "calendar", "alongside": "anchor", "departing": "warning",
          "revision": "hourglass", "file": "file_folder", "done": "white_check_mark",
-         "permit": "page_facing_up"}
+         "permit": "page_facing_up", "digest": "sunrise"}
 
 
 def subscribe_url(settings) -> str:

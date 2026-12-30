@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .core.pg import PostgresDatabase
 from .core.settings import Settings
-from .services import bnct, doc_checks, drive_api, mail_inbox, ntfy, permits, sailing_schedule, tracker
+from .services import bnct, digest, doc_checks, drive_api, mail_inbox, ntfy, permits, sailing_schedule, tracker
 from .services.action_items import ActionItems
 from .services.bnct_monitor import BnctMonitor, build_reading
 from .services.containers import Containers
@@ -383,6 +383,7 @@ def main() -> None:
             _safe(lambda: _poll_once(db, bnct_client), "poll")
             last_poll = time.monotonic()
         _safe(lambda: permits.maybe_send(db, settings), "permits")
+        _safe(lambda: digest.maybe_send(db, settings), "digest")
         try:
             scan_req = settings.get("scan_requested_at") or ""    # on-demand from the PWA
         except Exception:      # noqa: BLE001

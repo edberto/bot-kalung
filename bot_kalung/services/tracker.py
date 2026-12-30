@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 
 from ..core.constants import DEFAULT_QUARANTINE_COUNTRIES
 from ..core.db import Database, new_id
-from . import buyer_docs, doc_checks, doc_status, excel, naming, scanner, workbook
+from . import buyer_docs, doc_checks, doc_status, excel, naming, permits, scanner, workbook
 from .action_items import ActionItems
 from .containers import Containers
 from .shipments import Shipments
@@ -415,6 +415,7 @@ def _sync_doc_statuses(shipments: Shipments, action_items: ActionItems, by_key: 
             continue
         try:
             result.report += doc_status.sync_shipment(action_items, row, folder)
+            result.report += permits.sync_folder(shipments.db, row, folder)
             _auto_complete(shipments, row, folder, result)
         except Exception as exc:      # noqa: BLE001 - a bad folder must not stop the scan
             result.warnings.append(

@@ -318,7 +318,7 @@ const STATUS = [
 const DONE_STATUSES = new Set(["final","hardcopy_received"]);   // waiting_hardcopy is still outstanding
 const STATUS_COLOR = Object.fromEntries(STATUS.map(([v,,c])=>[v,c]));
 const EXPORTER_COLORS = { AMJ:"#2563eb", TTJ:"#7c3aed", NIT:"#16a34a", THREESTAR:"#dc2626", AMI:"#0d9488", PMA:"#db2777" };
-const NOTIF_COLORS = { schedule:"#2563eb", alongside:"#16a34a", departing:"#dc2626", container:"#d97706", revision:"#9333ea", file:"#0891b2", done:"#059669" };
+const NOTIF_COLORS = { permit:"#7c3aed", schedule:"#2563eb", alongside:"#16a34a", departing:"#dc2626", container:"#d97706", revision:"#9333ea", file:"#0891b2", done:"#059669" };
 const AUDIT = {
   shipment_created:  { label:"Pengiriman dibuat", color:"#2563eb" },
   shipment_completed:{ label:"Pengiriman ditandai selesai", color:"#059669" },
@@ -559,7 +559,7 @@ function showApp(){ $("splash").classList.add("hidden"); $("login").classList.ad
 async function getActive(){
   if(state.active) return state.active;
   const { data, error } = await sb.from("shipments")
-    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,action_items(code,status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
+    .select("id,exporter_code,sequence_number,vessel_name,voyage,etd_belawan,etd_source,destination_port,destination_country,container_quantity,container_size_short,booking_number,quarantine_required,notes,folder_path,iso,permit_until,action_items(code,status,title,updated_at,checks,acks),containers(container_no,last_status_code)")
     .eq("status","active");
   if(error) throw error;
   state.active = data||[]; return state.active;
@@ -621,8 +621,8 @@ function subscribeRealtime(){
 // -- router ---------------------------------------------------------------
 const TITLES = { status:"Perlu Perhatian", monitor:"Monitor", list:"Pengiriman Aktif", calendar:"Kalender",
   notif:"Notifikasi", more:"Lainnya", history:"Riwayat", search:"Cari", audit:"Log Aktivitas",
-  settings:"Pengaturan", forum:"Forum", note:"Catatan", vessels:"Kelola Kapal", scan:"Pindai Folder", inbox:"Kotak Masuk", detail:"Pengiriman" };
-const SUBVIEWS = new Set(["detail","history","search","audit","settings","forum","note","vessels","scan"]);
+  settings:"Pengaturan", forum:"Forum", note:"Catatan", vessels:"Kelola Kapal", scan:"Pindai Folder", inbox:"Kotak Masuk", detail:"Pengiriman", permits:"Izin Impor" };
+const SUBVIEWS = new Set(["detail","history","search","audit","settings","forum","note","vessels","scan","permits"]);
 
 // A future-dated JWT (device/server clock skew) rejects a request; it clears once
 // the token refreshes or the skew window passes, so we refresh + retry once.
@@ -660,6 +660,7 @@ async function nav(view, param, _retried, quiet, _back){
     else if(view==="note") await renderNoteThread(param);
     else if(view==="vessels") await renderManageVessels();
     else if(view==="scan") await renderScan();
+    else if(view==="permits") await renderPermits();
     else if(view==="inbox") await renderInbox();
     clearTimeout(spin);
     if(snap) scrollRestore(snap);
@@ -687,7 +688,9 @@ function needsRevision(it){ if(it.status!=="draft_received") return false; try {
 function docAlerts(s){
   const it=s.action_items||[];
   const need=it.filter(needsRevision).map(i=>i.title), late=it.filter(revisionLate).map(i=>i.title);
-  return [need.length?`<div class="kalert">🔴 Perlu revisi: ${esc(need.join(", "))}</div>`:"",
+  const pl=s.permit_until?daysBetween(s.permit_until,localYMD()):null;   // its PERMIT file's end date (scan)
+  return [pl!==null&&pl<=31?`<div class="kalert">📄 Izin impor ${pl<0?"sudah habis":"habis"} ${fmtDate(s.permit_until)}${pl<0?"":` (${pl} hari lagi)`}</div>`:"",
+          need.length?`<div class="kalert">🔴 Perlu revisi: ${esc(need.join(", "))}</div>`:"",
           late.length?`<div class="kalert">⏰ Revisi &gt; ${REVISION_HOURS} jam: ${esc(late.join(", "))}</div>`:""].join("");
 }
 function progressOf(s){ const it=s.action_items||[]; return [it.filter(i=>DONE_STATUSES.has(i.status)).length, it.length]; }
@@ -1254,6 +1257,7 @@ function renderMore(){
   const w=el(`<div class="card menu" style="padding:0">
     <div class="row tap" data-go="forum"><span class="ic">💬</span>Forum</div>
     <div class="row tap" data-go="vessels"><span class="ic">🚢</span>Kelola Kapal</div>
+    <div class="row tap" data-go="permits"><span class="ic">📄</span>Izin Impor</div>
     <div class="row tap" data-go="scan"><span class="ic">🔄</span>Pindai Folder</div>
     <div class="row tap" data-go="history"><span class="ic">🗂️</span>Riwayat</div>
     <div class="row tap" data-go="search"><span class="ic">🔍</span>Cari</div>
@@ -1697,6 +1701,45 @@ async function renderManageVessels(){
     }
     w.appendChild(card);
   }
+  $("views").innerHTML=""; $("views").appendChild(w);
+}
+
+// -- IZIN IMPOR (shipper → consignee permit dates; the worker reminds a month ahead) --
+async function renderPermits(){
+  const {data:rows,error}=await sb.from("import_permits").select("*").order("valid_until");
+  if(error) throw error;
+  const w=document.createElement("div"), today=localYMD(new Date());
+  const form=el(`<div class="card">
+    <div class="sectlabel" style="margin-top:0">Tambah / ubah izin</div>
+    <input id="pmS" class="big" placeholder="Shipper" style="margin-bottom:8px">
+    <input id="pmC" class="big" placeholder="Consignee" style="margin-bottom:8px">
+    <label class="metaline">Berlaku dari</label><input id="pmF" type="date" class="big" style="margin-bottom:8px">
+    <label class="metaline">Berlaku sampai</label><input id="pmU" type="date" class="big" style="margin-bottom:10px">
+    <div class="savebar" style="justify-content:flex-start;margin-top:0"><button class="iconbtn" style="color:var(--accent)">Simpan</button></div>
+    <div class="metaline" style="margin-top:8px">Shipper + consignee yang sama = diperbarui. Notifikasi jam 09.00 WIB, 1 bulan sebelum habis.</div></div>`);
+  const f=id=>form.querySelector(id);
+  f("button").onclick=async ()=>{
+    const row={shipper:f("#pmS").value.trim(), consignee:f("#pmC").value.trim(), valid_from:f("#pmF").value||null, valid_until:f("#pmU").value};
+    if(!row.shipper||!row.consignee||!row.valid_until){ toast("Isi shipper, consignee & tanggal habis"); return; }
+    const {error}=await sb.from("import_permits").upsert(row,{onConflict:"shipper,consignee"});
+    if(error){ toast("Gagal: "+error.message); return; } toast("Izin disimpan"); nav("permits");
+  };
+  w.appendChild(form);
+  if(!(rows||[]).length) w.appendChild(el(`<div class="empty">Belum ada izin impor.</div>`));
+  const card=el(`<div class="card"></div>`);
+  for(const r of rows||[]){
+    const left=daysBetween(r.valid_until,today);
+    const [txt,color]= left<0?["Habis","var(--danger)"] : left<=31?[`${left} hari`,"#d97706"] : ["Berlaku","var(--ok)"];
+    const row=el(`<div class="vrow"><span class="statuspill" style="background:${color}">${txt}</span>
+      <div style="flex:1"><b>${esc(r.shipper)} → ${esc(r.consignee)}</b><div class="metaline">${r.valid_from?fmtDate(r.valid_from)+" – ":"s/d "}${fmtDate(r.valid_until)}</div></div>
+      <button class="linkbtn" data-edit>Ubah</button><button class="linkbtn" style="color:var(--danger)" data-del>✕</button></div>`);
+    row.querySelector("[data-edit]").onclick=()=>{ f("#pmS").value=r.shipper; f("#pmC").value=r.consignee; f("#pmF").value=r.valid_from||""; f("#pmU").value=r.valid_until; window.scrollTo(0,0); };
+    row.querySelector("[data-del]").onclick=async ()=>{ if(!confirm(`Hapus izin ${r.shipper} → ${r.consignee}?`)) return;
+      const {error}=await sb.from("import_permits").delete().eq("shipper",r.shipper).eq("consignee",r.consignee);
+      if(error){ toast("Gagal: "+error.message); return; } toast("Izin dihapus"); nav("permits"); };
+    card.appendChild(row);
+  }
+  if((rows||[]).length) w.appendChild(card);
   $("views").innerHTML=""; $("views").appendChild(w);
 }
 

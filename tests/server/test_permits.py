@@ -53,4 +53,53 @@ with tempfile.TemporaryDirectory() as tmp:
     check("renewed C reminded again a month before", permits.maybe_send(
         db, settings, datetime(2027, 1, 5, 3, 0, tzinfo=timezone.utc)) == 1)
 
+# ---- the scan reads permit files into the table and onto the shipment --------
+from bot_kalung.services import doc_checks
+from bot_kalung.services.permits import _PERMIT_FILE
+
+check("permit file names", all(_PERMIT_FILE.search(n) for n in
+      ["PERMIT-NIT 2027.pdf", "IP-ABC.pdf", "Scan IP.pdf", "permit.pdf"])
+      and not any(_PERMIT_FILE.search(n) for n in ["SHIPPING.pdf", "PERMIT-x.xlsx", "ZIP.pdf"]))
+
+with tempfile.TemporaryDirectory() as tmp:
+    db = Database(db_path_for(Path(tmp)))
+    db.initialize()
+    folder = Path(tmp) / "12.NIT12"
+    folder.mkdir()
+    (folder / "PERMIT-ABC.pdf").write_bytes(b"pdf")
+    (folder / "SI NIT12.pdf").write_bytes(b"pdf")
+    db.execute("INSERT INTO shipments (id, exporter_code, sequence_number, status, created_at) "
+               "VALUES ('s1', 'NIT', 12, 'active', '2026-12-01')")
+    shipment = lambda: db.query_one("SELECT * FROM shipments WHERE id='s1'")
+    reply = {"shipper": "PT. Nusa Indah", "consignee": "ABC Trading Co.",
+             "valid_from": "2026-03-01", "valid_until": "2027-01-20"}
+    asked = []
+    ask = lambda pdf: asked.append(pdf) or dict(reply)
+
+    doc_checks.new_scan()
+    lines = permits.sync_folder(db, shipment(), folder, read=ask)
+    check("only the permit file is read", len(asked) == 1)
+    check("end date on the shipment", shipment()["permit_until"] == "2027-01-20")
+    row = db.query_one("SELECT * FROM import_permits")
+    check("row added, names tidied", row and (row["shipper"], row["consignee"], row["valid_until"])
+          == ("PT NUSA INDAH", "ABC TRADING CO", "2027-01-20") and len(lines) == 1)
+    check("cached: no second read, no report", permits.sync_folder(db, shipment(), folder, read=ask)
+          == [] and len(asked) == 1)
+
+    # an older permit in another folder doesn't roll the row back
+    old = Path(tmp) / "3.NIT3"
+    old.mkdir()
+    (old / "IP-ABC.pdf").write_bytes(b"old")
+    reply.update(valid_from="2025-03-01", valid_until="2026-02-20")
+    check("older file leaves the row", permits.sync_folder(db, shipment(), old, read=ask) == []
+          and db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2027-01-20")
+
+    # a renewed permit file replaces it
+    (folder / "PERMIT-ABC 2027.pdf").write_bytes(b"new")
+    reply.update(valid_from="2027-01-01", valid_until="2028-01-01")
+    lines = permits.sync_folder(db, shipment(), folder, read=ask)
+    check("renewal updates row and shipment", len(lines) == 1
+          and db.query_one("SELECT valid_until FROM import_permits")["valid_until"] == "2028-01-01"
+          and shipment()["permit_until"] == "2028-01-01")
+
 sys.exit(1 if failures else 0)
