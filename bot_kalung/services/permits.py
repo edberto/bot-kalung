@@ -5,8 +5,9 @@
   any image at the folder's top level (CKJ's "Green 2027.png", a Philippine
   BOC importer registration), which Claude classifies and reads. Per consignee
   the newest one counts. The soonest-ending one goes on the shipment (the PWA's
-  "Izin impor habis" label), and import_permits gets each exporter -> consignee
-  pair, renewed when a file shows a later end date.
+  "Izin impor habis" label), and import_permits gets each shipper -> consignee
+  pair (the exporter the permit names, else the exporter code), renewed when a
+  file shows a later end date.
 * Once a day at 09:00 WIB, one notification (in-app + ntfy) for each permit
   whose valid_until is a month away or less, once per valid_until.
 """
@@ -33,6 +34,7 @@ expiry date (e.g. a Philippine Bureau of Customs Certificate of Registration)?
 Read:
 - is_permit: true only for such a permit/registration
 - consignee: the importer / business name it is issued to
+- shipper: the exporter / consignor it names, if any
 - valid_from, valid_until: issue/registration date and expiry date, YYYY-MM-DD
 Null for anything not shown."""
 
@@ -40,15 +42,16 @@ _SCHEMA = {
     "type": "object",
     "properties": {"is_permit": {"type": "boolean"},
                    **{k: {"type": ["string", "null"]}
-                      for k in ("consignee", "valid_from", "valid_until")}},
-    "required": ["is_permit", "consignee", "valid_from", "valid_until"],
+                      for k in ("consignee", "shipper", "valid_from", "valid_until")}},
+    "required": ["is_permit", "consignee", "shipper", "valid_from", "valid_until"],
     "additionalProperties": False,
 }
 
 
 def parse(pdf: bytes) -> dict | None:
     """Pakistan's NAFSA import permit (text PDF): validity "DD-MM-YYYY to
-    DD-MM-YYYY", importer (consignee) in the left column. None when it isn't one."""
+    DD-MM-YYYY", importer (consignee) in the left column, exporter (shipper) in
+    the right. None when it isn't one."""
     import io
 
     import pdfplumber
@@ -59,10 +62,14 @@ def parse(pdf: bytes) -> dict | None:
         if not m:
             return None
         d, mo, y, d2, mo2, y2 = m.groups()
-        lines = (page.crop((0, 0, page.width / 2, page.height)).extract_text() or "").splitlines()
-        i = next((n for n, line in enumerate(lines) if "(Consignee)" in line), None)
-        consignee = lines[i + 1].strip() if i is not None and i + 1 < len(lines) else None
-        return {"is_permit": True, "consignee": consignee,
+
+        def after(half, label):          # the line under the column heading
+            lines = (page.crop(half).extract_text() or "").splitlines()
+            i = next((n for n, line in enumerate(lines) if label in line), None)
+            return lines[i + 1].strip() if i is not None and i + 1 < len(lines) else None
+        w, h = page.width, page.height
+        return {"is_permit": True, "consignee": after((0, 0, w / 2, h), "(Consignee)"),
+                "shipper": after((w / 2, 0, w, h), "(Consignor)"),
                 "valid_from": f"{y}-{mo}-{d}", "valid_until": f"{y2}-{mo2}-{d2}"}
 
 
@@ -97,7 +104,7 @@ def sync_folder(db, shipment, folder, fetch=None, read=parse, ask=ask) -> list[s
     """Read the folder's permits, store the soonest-ending one on the shipment,
     and add/renew import_permits rows. Returns report lines for changed rows."""
     fetch = fetch or doc_status._fetcher(folder)
-    newest: dict[str, dict] = {}            # consignee -> its latest permit in this folder
+    newest: dict[tuple, dict] = {}          # (shipper, consignee) -> its latest permit here
     for f in doc_status.list_files(folder):
         image = bool(_IMAGE.search(f.name))
         if f.folder != "root" or not f.ref or not (image or _PERMIT_PDF.search(f.name)):
@@ -115,17 +122,19 @@ def sync_folder(db, shipment, folder, fetch=None, read=parse, ask=ask) -> list[s
         # reads cached before is_permit existed were NAFSA parses: permits
         if data and data.get("is_permit", True) and consignee \
                 and _DATE.match(data.get("valid_until") or ""):
-            if data["valid_until"] > newest.get(consignee, {}).get("valid_until", ""):
-                newest[consignee] = data
+            # the exporter it names, else this folder's exporter (CKJ's BOC certificate names none)
+            pair = (_name(data.get("shipper")) or shipment["exporter_code"], consignee)
+            if data["valid_until"] > newest.get(pair, {}).get("valid_until", ""):
+                newest[pair] = data
     if not newest:
         return []
-    soonest = min(newest, key=lambda c: newest[c]["valid_until"])
-    if (newest[soonest]["valid_until"], soonest) != (shipment["permit_until"],
-                                                     shipment["permit_consignee"]):
+    soonest = min(newest, key=lambda k: newest[k]["valid_until"])
+    if (newest[soonest]["valid_until"], soonest[1]) != (shipment["permit_until"],
+                                                        shipment["permit_consignee"]):
         db.execute("UPDATE shipments SET permit_until=?, permit_consignee=? WHERE id=?",
-                   (newest[soonest]["valid_until"], soonest, shipment["id"]))
-    shipper, lines = shipment["exporter_code"], []
-    for consignee, r in newest.items():
+                   (newest[soonest]["valid_until"], soonest[1], shipment["id"]))
+    lines = []
+    for (shipper, consignee), r in newest.items():
         start = r["valid_from"] if _DATE.match(r.get("valid_from") or "") else None
         row = db.query_one("SELECT valid_until FROM import_permits WHERE shipper=? AND consignee=?",
                            (shipper, consignee))

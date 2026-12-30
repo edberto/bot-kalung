@@ -72,11 +72,11 @@ with tempfile.TemporaryDirectory() as tmp:
                "VALUES ('s1', 'TTJ', 12, 'active', '2026-12-01')")
     shipment = lambda: db.query_one("SELECT * FROM shipments WHERE id='s1'")
     files = {   # what each file says
-        b"pdf:shaheen-old": {"is_permit": True, "consignee": "Shaheen enterprises",
+        b"pdf:shaheen-old": {"is_permit": True, "consignee": "Shaheen enterprises", "shipper": "CV. TASHA TRADING JAYA",
                              "valid_from": "2026-01-06", "valid_until": "2027-01-06"},
-        b"pdf:shaheen-new": {"is_permit": True, "consignee": "Shaheen Enterprises.",
+        b"pdf:shaheen-new": {"is_permit": True, "consignee": "Shaheen Enterprises.", "shipper": "CV TASHA TRADING JAYA",
                              "valid_from": "2026-12-05", "valid_until": "2027-06-05"},
-        b"png:green": {"is_permit": True, "consignee": "GREENCOIL INDUSTRIES INC",
+        b"png:green": {"is_permit": True, "consignee": "GREENCOIL INDUSTRIES INC", "shipper": None,
                        "valid_from": "2026-12-29", "valid_until": "2027-12-29"},
         b"png:photo": {"is_permit": False, "consignee": None, "valid_from": None, "valid_until": None},
     }
@@ -91,8 +91,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check("its end date and consignee on the shipment",
           (shipment()["permit_until"], shipment()["permit_consignee"]) == ("2027-01-06", "SHAHEEN ENTERPRISES"))
     row = db.query_one("SELECT * FROM import_permits")
-    check("row added under the exporter code", row and (row["shipper"], row["consignee"], row["valid_until"])
-          == ("TTJ", "SHAHEEN ENTERPRISES", "2027-01-06") and len(lines) == 1)
+    check("row added under the exporter the permit names", row and (row["shipper"], row["consignee"],
+          row["valid_until"]) == ("CV TASHA TRADING JAYA", "SHAHEEN ENTERPRISES", "2027-01-06")
+          and len(lines) == 1)
     check("cached: no second read, no report", sync() == [] and len(parsed) == 1)
 
     # the renewal lands next to the old one: the newest per consignee counts
@@ -107,8 +108,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (folder / "foto.jpg").write_bytes(b"png:photo")
     lines = sync()
     check("images go to Claude", sorted(asked) == [b"png:green", b"png:photo"])
-    check("second consignee gets its own row", len(db.query("SELECT 1 FROM import_permits")) == 2
-          and len(lines) == 1)
+    check("second consignee gets its own row, shipper = exporter code when unnamed",
+          db.query_one("SELECT shipper FROM import_permits WHERE consignee='GREENCOIL INDUSTRIES INC'")
+          ["shipper"] == "TTJ" and len(db.query("SELECT 1 FROM import_permits")) == 2 and len(lines) == 1)
     check("shipment shows the soonest-ending consignee",
           (shipment()["permit_until"], shipment()["permit_consignee"]) == ("2027-06-05", "SHAHEEN ENTERPRISES"))
     check("the non-permit image is read once", sync() == [] and len(asked) == 2)
