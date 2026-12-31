@@ -243,7 +243,9 @@ def _poll_once(db, bnct_client, drive_client=None) -> None:
             vessels, row["vessel_name"] or "", row["voyage"] or "")
         board.process(row["id"], reading)
     watched = _poll_containers(bnct_client, containers, notifications, vessels)
-    _safe(lambda: _gate_in_shots(db, drive_client, watched), "gate-in")
+    if watched and drive_client is not None and _gate_in_busy.acquire(blocking=False):
+        threading.Thread(target=_gate_in_shots, args=(db, watched), daemon=True,
+                         name="gate-in").start()
     ActionItems(db).alert_overdue_revisions(notifications)
     _push_new_notifications(db, seen)
     log.info("poll: %d vessels on portal, %d shipment monitors, %d board voyages",
@@ -309,14 +311,25 @@ def _poll_containers(bnct_client, containers, notifications, vessels) -> list:
     return [r["id"] for r in rows]
 
 
-def _gate_in_shots(db, drive_client, container_ids) -> None:
+_gate_in_busy = threading.Lock()     # one batch at a time, a busy poll just skips
+
+
+def _gate_in_shots(db, container_ids) -> None:
     """BNCT screenshot into the photo folder for each watched container that is
-    in (gate_in). Needs the Google sign-in to write, like the mail saves."""
-    _, drive = mail_inbox.clients()
-    if drive is None or drive_client is None or not container_ids:
-        return
-    for line in gate_in.save_pending(db, container_ids, _resolver(drive_client), drive):
-        log.info("gate-in: saved %s", line)
+    in (gate_in), off the main loop: a browser run takes 10-20 s a container.
+    Needs the Google sign-in to write, like the mail saves. Own Drive clients:
+    googleapiclient clients are not thread-safe."""
+    def run():
+        _, drive = mail_inbox.clients()
+        if drive is None:
+            return
+        resolver = _resolver(drive_api.DriveClient(_config()["drive_creds"]))
+        for line in gate_in.save_pending(db, container_ids, resolver, drive):
+            log.info("gate-in: saved %s", line)
+    try:
+        _safe(run, "gate-in")
+    finally:
+        _gate_in_busy.release()
 
 
 def container_digest(received):
