@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .core.pg import PostgresDatabase
 from .core.settings import Settings
-from .services import bnct, digest, doc_checks, drive_api, mail_inbox, ntfy, permits, sailing_schedule, tracker
+from .services import bnct, digest, doc_checks, drive_api, gate_in, mail_inbox, ntfy, permits, sailing_schedule, tracker
 from .services.action_items import ActionItems
 from .services.bnct_monitor import BnctMonitor, build_reading
 from .services.containers import Containers
@@ -225,7 +225,7 @@ def _resolve_photo_folders(db, drive_client) -> None:
         log.info("photos: linked %d container folder(s)", filled)
 
 
-def _poll_once(db, bnct_client) -> None:
+def _poll_once(db, bnct_client, drive_client=None) -> None:
     monitor = BnctMonitor(db)
     board = VesselMonitor(db)
     containers = Containers(db)
@@ -242,7 +242,8 @@ def _poll_once(db, bnct_client) -> None:
         reading = bnct.read_for_shipment(
             vessels, row["vessel_name"] or "", row["voyage"] or "")
         board.process(row["id"], reading)
-    _poll_containers(bnct_client, containers, notifications, vessels)
+    watched = _poll_containers(bnct_client, containers, notifications, vessels)
+    _safe(lambda: _gate_in_shots(db, drive_client, watched), "gate-in")
     ActionItems(db).alert_overdue_revisions(notifications)
     _push_new_notifications(db, seen)
     log.info("poll: %d vessels on portal, %d shipment monitors, %d board voyages",
@@ -269,7 +270,7 @@ def _push_new_notifications(db, seen_ids: set) -> None:
         log.info("ntfy: pushed %d new notification(s)", pushed)
 
 
-def _poll_containers(bnct_client, containers, notifications, vessels) -> None:
+def _poll_containers(bnct_client, containers, notifications, vessels) -> list:
     """Poll containers only for active shipments whose vessel is alongside and not
     departing — 51-STACK RECEIVING only happens then. Notify on the transition."""
     rows, watchable = [], {}
@@ -281,12 +282,12 @@ def _poll_containers(bnct_client, containers, notifications, vessels) -> None:
         if watchable[key]:
             rows.append(row)
     if not rows:
-        return
+        return []
     numbers = sorted({r["container_no"] for r in rows})
     try:
         cards = bnct_client.fetch_containers_batch(numbers)
     except Exception:      # noqa: BLE001 - container polling is best-effort
-        return
+        return []
     stamp = datetime.now().isoformat(timespec="seconds")
     received = []      # (label, container_no, shipment_id) newly received this poll
     for row in rows:
@@ -305,6 +306,17 @@ def _poll_containers(bnct_client, containers, notifications, vessels) -> None:
     digest = container_digest(received)
     if digest:
         notifications.add("container", *digest, created_at=stamp)
+    return [r["id"] for r in rows]
+
+
+def _gate_in_shots(db, drive_client, container_ids) -> None:
+    """BNCT screenshot into the photo folder for each watched container that is
+    in (gate_in). Needs the Google sign-in to write, like the mail saves."""
+    _, drive = mail_inbox.clients()
+    if drive is None or drive_client is None or not container_ids:
+        return
+    for line in gate_in.save_pending(db, container_ids, _resolver(drive_client), drive):
+        log.info("gate-in: saved %s", line)
 
 
 def container_digest(received):
@@ -356,7 +368,7 @@ def main() -> None:
     bnct_client = bnct.HttpBnctClient()
 
     if "--once" in sys.argv:
-        _safe(lambda: _poll_once(db, bnct_client), "poll")
+        _safe(lambda: _poll_once(db, bnct_client, drive_client), "poll")
         _safe(lambda: _scan_once(db, drive_client), "scan")
         _safe(lambda: _mail_poll(db), "mail")
         return
@@ -380,7 +392,7 @@ def main() -> None:
         poll_interval = _interval(settings, "poll_interval_minutes", cfg["poll_interval"])
         scan_interval = _interval(settings, "scan_interval_minutes", cfg["scan_interval"])
         if now - last_poll >= poll_interval:
-            _safe(lambda: _poll_once(db, bnct_client), "poll")
+            _safe(lambda: _poll_once(db, bnct_client, drive_client), "poll")
             last_poll = time.monotonic()
         _safe(lambda: permits.maybe_send(db, settings), "permits")
         _safe(lambda: digest.maybe_send(db, settings), "digest")

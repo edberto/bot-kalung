@@ -332,6 +332,12 @@ def _ask_photos(images: list[bytes]) -> dict:
     return json.loads(next(b.text for b in resp.content if b.type == "text"))
 
 
+def _is_photo(f) -> bool:
+    """A container photo: an image, but not the bot's own BNCT gate-in screenshot."""
+    return (not f.is_dir() and bool(_IMAGE.search(f.name))
+            and not f.name.upper().startswith("GATE IN"))
+
+
 def _photo_sets(folder, containers) -> dict:
     """{container_no: [image nodes]} from Foto/: one subfolder per container
     ("1.ONEU5311830-galang 8 oct"), or the photos loose in Foto/ when the
@@ -347,9 +353,8 @@ def _photo_sets(folder, containers) -> dict:
     for c in containers:
         sub = next((d for d in entries if d.is_dir() and c in _norm(d.name)), None)
         if sub is not None:
-            out[c] = [f for f in drive._safe_iterdir(sub)
-                      if not f.is_dir() and _IMAGE.search(f.name)]
-    loose = [f for f in entries if not f.is_dir() and _IMAGE.search(f.name)]
+            out[c] = [f for f in drive._safe_iterdir(sub) if _is_photo(f)]
+    loose = [f for f in entries if _is_photo(f)]
     if len(containers) == 1 and loose and not out:
         out[containers[0]] = loose
     # Container folders whose number isn't on the VGM (a swapped container).

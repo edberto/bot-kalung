@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS containers (
     photo_folder_ref  TEXT,
     note              TEXT,
     tarik             TEXT,
+    gate_in_ref       TEXT,          -- the BNCT gate-in screenshot saved to Drive
     UNIQUE (shipment_id, container_no)
 );
 
