@@ -989,9 +989,15 @@ async function renderDetail(id){
   for(const c of conts){
     const recv=isDoneCode(c.last_status_code);
     const st=(c.last_status_code||c.last_status_text)?`${c.last_status_code||""}-${c.last_status_text||""}`.replace(/^-|-$/g,""):"Belum ada data";
+    // gate-in screenshot (worker, gate_in.py): saved / failed (retrying) / pending / not in yet
+    const shot=c.gate_in_ref?`<a href="https://drive.google.com/file/d/${encodeURIComponent(c.gate_in_ref.replace(/^drive:/,""))}/view" target="_blank" rel="noopener" style="color:var(--ok)">📷 Foto gate in tersimpan</a>`
+      :!recv?`<span style="color:var(--muted)">📷 Belum gate in</span>`
+      :c.gate_in_error?`<span style="color:#dc2626" title="${esc(c.gate_in_error)}">📷 Foto gate in gagal — dicoba lagi</span>`
+      :`<span style="color:#d97706">📷 Foto gate in menunggu</span>`;
     const row=el(`<div class="item cont il" style="border-left-color:${recv?"#16a34a":"transparent"}">
       <div class="t"><div class="no">${esc(c.container_no)}</div>
       <div class="st" style="color:${recv?"var(--ok)":"var(--muted)"}">${esc(st)}${c.last_site?" · "+esc(c.last_site):""}</div>
+      <div class="st">${shot}</div>
       ${(c.tarik||c.note)?`<div class="st" style="color:var(--text-2)">${[c.tarik?`🚚 Tarik ${esc(c.tarik)}`:"", c.note?`📍 ${esc(c.note)}`:""].filter(Boolean).join(" · ")}</div>`:""}</div></div>`);
     const copy=el(`<button class="linkbtn">Salin</button>`);
     copy.onclick=()=>{ navigator.clipboard.writeText(c.container_no).then(()=>toast("Nomor disalin")); };

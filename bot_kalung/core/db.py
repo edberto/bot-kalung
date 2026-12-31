@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS containers (
     note              TEXT,
     tarik             TEXT,
     gate_in_ref       TEXT,          -- the BNCT gate-in screenshot saved to Drive
+    gate_in_error     TEXT,          -- why the last try failed (cleared once saved)
     UNIQUE (shipment_id, container_no)
 );
 

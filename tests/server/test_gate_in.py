@@ -102,10 +102,14 @@ with tempfile.TemporaryDirectory() as tmp:
     check("no Foto folder, not in yet: no browser work", {s[0] for s in shots} == {"TIDU5227478", "MSKU2222222"})
     check("ref stored", db.query_one("SELECT gate_in_ref FROM containers WHERE id='c0'")[0] == "drive:new1")
 
+    check("failure noted for the app", db.query_one(
+        "SELECT gate_in_error FROM containers WHERE id='c1'")[0] == "portal down")
     fail.clear()
     shots.clear()
     gate_in.save_pending(db, ids, folders.get, drive, now, pages)
     check("failed one retried, saved one not taken again", [s[0] for s in shots] == ["MSKU2222222"])
+    check("cleared once saved", db.query_one(
+        "SELECT gate_in_error FROM containers WHERE id='c1'")[0] is None)
     check("loose photos: straight into Foto/", drive.made[-1] == ("Foto", "GATE IN MSKU2222222 31-12-2026.png"))
 
     db.execute("UPDATE containers SET gate_in_ref=NULL WHERE id='c0'")

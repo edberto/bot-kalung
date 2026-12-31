@@ -121,11 +121,14 @@ def save_pending(db, container_ids, resolver, drive, now=None, open_page=None) -
                               r["vessel_name"] or "", r["voyage"] or "")
                 name = file_name(r["container_no"], now)
                 ref = _upload(drive, folder, r["container_no"], name, png)
-                db.execute("UPDATE containers SET gate_in_ref=? WHERE id=?", (ref, r["id"]))
+                db.execute("UPDATE containers SET gate_in_ref=?, gate_in_error=NULL WHERE id=?",
+                           (ref, r["id"]))
                 report.append(f"{folder.name}/{name}")
             except Exception as exc:      # noqa: BLE001 - retried next poll
                 log.warning("gate-in: %s not saved, retrying next poll (%s)",
                             r["container_no"], exc)
+                db.execute("UPDATE containers SET gate_in_error=? WHERE id=?",
+                           (str(exc)[:300] or type(exc).__name__, r["id"]))
     return report
 
 
